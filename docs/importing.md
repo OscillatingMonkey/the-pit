@@ -25,7 +25,8 @@ What happens:
    (left alone), and which are **already there with a different value**.
 2. New keys are added, `sealed` unless you pass `-p plain` or `-p hashed`.
 3. Keys whose value differs are kept as they are in the pit unless you confirm (or pass
-   `--overwrite`). A replaced value stays in the secret's history (`pit history`).
+   `--overwrite`). A replaced value stays in the secret's history: `pit versions` lists it, `pit rollback --to N`
+   puts it back.
 4. Keys with no value are skipped. Declare them with `pit declare`.
 
 `--to` defaults to the folder's `.pit.toml` link; without either you are asked. A missing project or

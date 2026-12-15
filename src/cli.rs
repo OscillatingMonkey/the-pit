@@ -133,11 +133,29 @@ pub enum Cmd {
         #[arg(long)]
         push: bool,
     },
-    /// Put a secret's previous value back.
+    /// Put a secret's previous value back (or an earlier one, or a connection's earlier token).
     Rollback {
         /// [SCOPE] NAME — scope is global, PROJECT or PROJECT/CHANNEL[/CHANNEL…] (defaults to .pit.toml)
-        #[arg(num_args = 1..=2)]
+        #[arg(num_args = 1..=2, required_unless_present = "connection")]
         args: Vec<String>,
+        /// The version to make current, from `pit versions` (default 1, the previous value).
+        #[arg(long)]
+        to: Option<u64>,
+        /// Roll back this connection's token instead of a secret.
+        #[arg(long, conflicts_with = "args")]
+        connection: Option<String>,
+        /// Do not check the earlier token with the service first (connections only).
+        #[arg(long, requires = "connection")]
+        skip_verify: bool,
+    },
+    /// A secret's current and earlier values (or a connection's tokens): fingerprints and dates, never values.
+    Versions {
+        /// [SCOPE] NAME — scope is global, PROJECT or PROJECT/CHANNEL[/CHANNEL…] (defaults to .pit.toml)
+        #[arg(num_args = 1..=2, required_unless_present = "connection")]
+        args: Vec<String>,
+        /// List this connection's tokens instead of a secret's values.
+        #[arg(long, conflicts_with = "args")]
+        connection: Option<String>,
     },
 
     /// Where a channel's secrets go.
@@ -611,6 +629,9 @@ pub struct RevealArgs {
     /// Write to a file (0600) instead of printing.
     #[arg(long)]
     out: Option<PathBuf>,
+    /// Show an earlier value: a number from `pit versions` (0 is the current one).
+    #[arg(long)]
+    version: Option<u64>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -1367,14 +1388,51 @@ pub fn run(cli: Cli) -> Result<i32> {
         }
         Cmd::Due { within } => upkeep::due(&within)?,
         Cmd::Rotate { args, push } => return upkeep::rotate(&args, push),
-        Cmd::Rollback { args } => {
-            let (scope, name) = scope_name(&args)?;
-            let r = call("secret.rollback", json!({"scope": scope, "name": name}))?;
-            ui::ok(&format!(
-                "{name} is back to {}",
-                r["fp"].as_str().unwrap_or("")
-            ));
+        Cmd::Rollback {
+            args,
+            to,
+            connection,
+            skip_verify,
+        } => {
+            let to = to.unwrap_or(1);
+            if let Some(name) = connection {
+                let r = call(
+                    "conn.rollback",
+                    json!({"name": name, "to": to, "skip_verify": skip_verify}),
+                )?;
+                ui::ok(&format!(
+                    "{name} is back to token {} → {}{}",
+                    r["fp"].as_str().unwrap_or(""),
+                    r["account"].as_str().unwrap_or(""),
+                    if skip_verify { " (not checked)" } else { "" }
+                ));
+                ui::note("the token it replaced is now version 1 — `pit versions --connection` lists them");
+            } else {
+                let (scope, name) = scope_name(&args)?;
+                let r = call(
+                    "secret.rollback",
+                    json!({"scope": scope, "name": name, "to": to}),
+                )?;
+                ui::ok(&format!(
+                    "{name} is back to {}",
+                    r["fp"].as_str().unwrap_or("")
+                ));
+                ui::note(&format!(
+                    "the value it replaced ({}) is now version 1",
+                    r["replaced"].as_str().unwrap_or("empty")
+                ));
+            }
         }
+        Cmd::Versions { args, connection } => match connection {
+            Some(name) => print_versions(&call("conn.versions", json!({"name": name}))?, true),
+            None => {
+                let (scope, name) = scope_name(&args)?;
+                print_versions(
+                    &call("secret.versions", json!({"scope": scope, "name": name}))?,
+                    false,
+                );
+            }
+        },
 
         Cmd::Dest(d) => dest(d)?,
         Cmd::Connect(a) => connect(a)?,
@@ -2117,9 +2175,76 @@ fn set(a: SetArgs) -> Result<()> {
     Ok(())
 }
 
+/// The table `pit versions` prints. Version 0 is shown as `current`.
+fn print_versions(r: &Value, connection: bool) {
+    let rows = r["versions"].as_array().cloned().unwrap_or_default();
+    if rows.is_empty() {
+        ui::note(&format!(
+            "{} is empty — it has no current or earlier value",
+            r["name"].as_str().unwrap_or("")
+        ));
+        return;
+    }
+    let num = |v: &Value| match v["version"].as_u64() {
+        Some(0) => "current".to_string(),
+        Some(n) => n.to_string(),
+        None => String::new(),
+    };
+    if connection {
+        println!("  {:<8} {:<14} {:<21} account", "#", "fingerprint", "set");
+        for v in &rows {
+            println!(
+                "  {:<8} {:<14} {:<21} {}",
+                num(v),
+                v["fp"].as_str().unwrap_or("—"),
+                v["set"].as_str().unwrap_or(""),
+                v["account"].as_str().unwrap_or("")
+            );
+            ui::note(v["note"].as_str().unwrap_or(""));
+        }
+    } else {
+        println!(
+            "  {:<8} {:<14} {:<21} {:>6}  stored as",
+            "#", "fingerprint", "set", "length"
+        );
+        for v in &rows {
+            let stored = match v["stored_as"].as_str().unwrap_or("") {
+                "hashed" => "one-way",
+                o => o,
+            };
+            println!(
+                "  {:<8} {:<14} {:<21} {:>6}  {}",
+                num(v),
+                v["fp"].as_str().unwrap_or(""),
+                v["set"].as_str().unwrap_or(""),
+                v["len"].as_u64().unwrap_or(0),
+                stored
+            );
+        }
+    }
+    if rows.len() > 1 {
+        ui::note(&format!(
+            "`pit rollback {}--to N` makes version N current",
+            if connection {
+                format!("--connection {} ", r["name"].as_str().unwrap_or(""))
+            } else {
+                format!(
+                    "{} {} ",
+                    r["scope"].as_str().unwrap_or(""),
+                    r["name"].as_str().unwrap_or("")
+                )
+            }
+        ));
+    }
+}
+
 fn reveal(a: RevealArgs) -> Result<()> {
     let (scope, name) = scope_name(&a.args)?;
-    let r = call("secret.reveal", json!({"scope": scope, "name": name}))?;
+    let mut args = json!({"scope": scope, "name": name});
+    if let Some(v) = a.version {
+        args["version"] = json!(v);
+    }
+    let r = call("secret.reveal", args)?;
     let v = Zeroizing::new(crypto::b64d(r["value_b64"].as_str().unwrap_or(""))?);
     if let Some(out) = a.out {
         paths::write_private(&out, &v)?;

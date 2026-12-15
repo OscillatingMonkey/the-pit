@@ -386,6 +386,7 @@ init = rpc(1, "initialize", {"protocolVersion": "2025-06-18"})
 check(init["result"]["serverInfo"]["name"] == "the-pit", "MCP initialize")
 tools = [t["name"] for t in rpc(2, "tools/list")["result"]["tools"]]
 check("pit_push" in tools and not any("reveal" in t for t in tools), "MCP exposes no reveal tool")
+check("pit_versions" in tools, "MCP lists versions (fingerprints only)")
 lst = rpc(3, "tools/call", {"name": "pit_list", "arguments": {}})["result"]["content"][0]["text"]
 check("API_KEY" in lst and "rotated-by-tool" not in lst, "MCP list shows names only")
 gen = rpc(4, "tools/call", {"name": "pit_generate", "arguments": {"scope": "demo/development", "name": "API_KEY"}})["result"]
@@ -859,6 +860,93 @@ r = sh(["diff", "demo/rot"])
 check("differs there:  ROT_KEY" in r.stdout and "changed since" not in r.stdout, "diff finds a value edited by hand in the dotenv file")
 r = raw("remote", {"project": "demo", "channel": "rot"}, client="mcp")
 check(r["ok"] and r["data"]["destinations"][0]["differs_there"] == ["ROT_KEY"] and "edited-by-hand" not in json.dumps(r) and "rotated-by-command" not in json.dumps(r), "the diff op returns names and labels, never values")
+
+# 21l. one secret's earlier values (ADR-0001)
+sh(["project", "add", "ver", "--channels", "dev"])
+for v in ("v1-aaaa", "v2-bbbbbb", "v3-cc", "v4-dddddddd"):
+    sh(["set", "ver/dev", "ROLL"], stdin=v + "\n")
+def versions(*args):
+    rows = {}
+    for line in sh(["versions"] + list(args)).stdout.splitlines()[1:]:
+        f = line.split()
+        if f: rows[f[0]] = f
+    return rows
+before = versions("ver/dev", "ROLL")
+check([before[k][4] for k in ("current", "1", "2", "3")] == ["11", "5", "9", "7"] and all(before[k][5] == "sealed" for k in before), "versions lists the current value and each earlier one, newest first, by length and fingerprint")
+check(not any(v in sh(["versions", "ver/dev", "ROLL"]).stdout for v in ("v1-aaaa", "v4-dddddddd")), "versions shows no values")
+r = sh(["rollback", "ver/dev", "ROLL", "--to", "3"], ok=False)
+check(r.returncode != 0 and "approval" in r.stderr, "rollback --to asks for approval")
+r = raw("secret.rollback", {"scope": "ver/dev", "name": "ROLL", "to": 3}, client="mcp")
+check(r.get("error", {}).get("code") == "refused", "rollback is refused to AI clients")
+approved(["rollback", "ver/dev", "ROLL", "--to", "3"])
+after = versions("ver/dev", "ROLL")
+check([after[k][1] for k in ("current", "1", "2", "3")] == [before[k][1] for k in ("3", "current", "1", "2")], "rollback --to 3: version 3 is current, the replaced value is version 1, nothing else moves")
+r = sh(["log", "--event", "secret.rollback", "-n", "1"])
+check(before["3"][1] in r.stdout and before["current"][1] in r.stdout, "the audit entry records the new and the old fingerprint")
+p = spawn(["rollback", "ver/dev", "ROLL", "--to", "9"]); p.expect("Password: "); p.sendline(PW)
+check(p.expect(["1 to 3", pexpect.EOF]) == 0, "rolling back to a version that does not exist says which ones do")
+p.expect(pexpect.EOF)
+r = sh(["reveal", "ver/dev", "ROLL", "--version", "2"], ok=False)
+check(r.returncode != 0 and "approval" in r.stderr and "v3-cc" not in r.stdout, "reveal --version asks for approval")
+check("v3-cc" in approved(["reveal", "ver/dev", "ROLL", "--version", "2"]), "reveal --version shows that earlier value once approved")
+r = raw("secret.reveal", {"scope": "ver/dev", "name": "ROLL", "version": 2}, client="mcp")
+check(r.get("error", {}).get("code") == "refused", "reveal --version is refused to AI clients")
+r = sh(["log", "--event", "reveal", "-n", "1"])
+check('"version":2' in r.stdout and after["2"][1] in r.stdout, "the reveal's audit entry names the version and its fingerprint")
+r = raw("secret.versions", {"scope": "ver/dev", "name": "ROLL"}, client="mcp")
+check(r.get("ok") and len(r["data"]["versions"]) == 4 and "v1-aaaa" not in json.dumps(r), "AI clients may list versions; no values in it")
+sh(["set", "ver/dev", "PIN", "-p", "hashed"], stdin="1111\n")
+sh(["set", "ver/dev", "PIN"], stdin="2222\n")
+check(versions("ver/dev", "PIN")["1"][5] == "one-way", "versions says how each value is stored")
+p = spawn(["reveal", "ver/dev", "PIN", "--version", "1"])
+if p.expect(["Password: ", "one-way"]) == 0:
+    p.sendline(PW); p.expect("one-way")
+p.expect(pexpect.EOF); p.close()
+check(p.exitstatus != 0 and "1111" not in p.before, "a one-way earlier value cannot be revealed")
+
+# 21m. a connection's earlier tokens (ADR-0002), with a stand-in flyctl
+FAKE_FLY_LOG = os.path.join(OUT, "fly-pushes.log")
+stop_agent()
+real_path = env["PATH"]
+env["PATH"] = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fakes") + ":" + real_path
+env["FAKE_FLY_LOG"] = FAKE_FLY_LOG
+p = spawn(["unlock"]); p.expect("Password: "); p.sendline(PW); p.expect(pexpect.EOF)
+def connect(token):
+    p = spawn(["connect", "fly", "--name", "flyc"]); p.expect("Token: "); p.sendline(token)
+    p.expect("Password: "); p.sendline(PW); p.expect(pexpect.EOF)
+def pushed_with():
+    sh(["push", "ver/dev", "flyd", "-y"])
+    return open(FAKE_FLY_LOG).read().split()[-1]
+connect("tok-alpha"); connect("tok-beta")
+rows = versions("--connection", "flyc")
+check(rows["current"][-1] == "beta@fly.test" and rows["1"][-1] == "alpha@fly.test" and "2" not in rows, "replacing a token keeps the old one, with the account it verified as")
+check("tok-" not in sh(["versions", "--connection", "flyc"]).stdout, "connection versions show no tokens")
+approved(["dest", "add", "ver/dev", "flyd", "--kind", "fly", "--set", "app=ver-app", "--connection", "flyc"])
+check(pushed_with() == "beta", "a push uses the current token")
+r = sh(["rollback", "--connection", "flyc"], ok=False)
+check(r.returncode != 0 and "approval" in r.stderr, "rolling back a token asks for approval")
+r = raw("conn.rollback", {"name": "flyc", "skip_verify": True}, client="mcp")
+check(r.get("error", {}).get("code") == "refused", "rolling back a token is refused to AI clients")
+r = raw("conn.versions", {"name": "flyc"}, client="mcp")
+check(r.get("ok") and len(r["data"]["versions"]) == 2, "AI clients may list a connection's tokens (fingerprints only)")
+check("alpha@fly.test" in approved(["rollback", "--connection", "flyc"]), "rollback checks the earlier token with the service")
+check(pushed_with() == "alpha", "after rollback the push uses the earlier token")
+r = sh(["log", "--event", "conn.rollback", "-n", "1"])
+check(rows["1"][1] in r.stdout and rows["current"][1] in r.stdout, "the token rollback is audited with both fingerprints")
+p = spawn(["connect", "fly", "--name", "flyc", "--use-cli"]); p.expect("Password: "); p.sendline(PW); p.expect(pexpect.EOF)
+rows = versions("--connection", "flyc")
+check(rows["1"][-1] == "alpha@fly.test" and rows["2"][-1] == "beta@fly.test", "moving to the CLI's sign-in keeps the earlier tokens")
+out = approved(["rollback", "--connection", "flyc", "--to", "2", "--skip-verify"])
+check("not checked" in out and pushed_with() == "beta", "rollback --to 2 --skip-verify puts that token back in use")
+sh(["dest", "rm", "ver/dev", "flyd"])
+approved(["disconnect", "flyc"])
+connect("tok-gamma")
+rows = versions("--connection", "flyc")
+check(list(rows) == ["current"], "disconnect removes the earlier tokens with the connection")
+approved(["disconnect", "flyc"])
+stop_agent()
+env["PATH"] = real_path; del env["FAKE_FLY_LOG"]
+p = spawn(["unlock"]); p.expect("Password: "); p.sendline(PW); p.expect(pexpect.EOF)
 
 # 22. destroy
 p = spawn(["emergency", "destroy"]); p.expect(r"Type (DESTROY [0-9a-f]+)"); phrase = p.match.group(1); p.sendline(phrase); p.expect("vault is gone"); p.expect(pexpect.EOF)

@@ -1,9 +1,9 @@
 # ADR-0001: A secret's earlier values can be listed, restored by number, and revealed with approval
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-11
-- Decided by: proposed by Claude, awaiting the user
-- Related: ADR-0002, `src/values.rs` (`set`, `reprotect`), `src/ops.rs` (`secret.rollback`, policy table), `docs/concepts.md`
+- Decided by: the user (2026-12-14, 'fill in all the gaps'), design proposed by Claude
+- Related: ADR-0002, `src/versions.rs`, `src/values.rs` (`set`, `reprotect`), `src/ops.rs` (`secret.rollback`, policy table), `docs/concepts.md`
 
 ## Context
 
@@ -20,18 +20,19 @@ filled by `values::set`). Each kept value carries its fingerprint, `set_at` and 
 
 ## Decision
 
-1. **`pit versions PROJECT/CHANNEL NAME`** (op `secret.versions`) lists the current value and each
-   earlier one: number (0 = current, 1 = newest earlier), fingerprint, length, when it was set, and
-   how it is stored. It never returns a value. It is a read-only listing, so it needs no approval
-   and is open to AI clients, like `pit ls`.
-2. **`pit rollback NAME --to N`** makes version N current. The value it replaces moves to the front
-   of the history, and version N leaves it. Nothing else is reordered or lost, and the five-value
-   limit still holds. Without `--to`, `pit rollback` keeps today's meaning (`--to 1`). It still
-   always asks for approval, AI clients are still refused, and the audit entry records the new
-   and old fingerprints.
-3. **`pit reveal NAME --version N`** reveals an earlier value. It uses the same op and policy as
-   reveal (`secret.reveal`): always asks for approval, refused to AI clients, audit entry names the
-   version and its fingerprint. A one-way (`hashed`) version cannot be revealed, as today.
+1. **`pit versions [SCOPE] NAME`** (op `secret.versions`) lists the current value and each
+   earlier one: number (0 = current, shown as `current`; 1 = newest earlier), fingerprint, when
+   it was set, length, and how it is stored. It never returns a value. It is a read-only listing,
+   so it needs no approval and is open to AI clients, like `pit ls`.
+2. **`pit rollback [SCOPE] NAME --to N`** makes version N current. The value it replaces moves to
+   the front of the history, and version N leaves it. Nothing else is reordered or lost, and the
+   five-value limit still holds. Without `--to`, `pit rollback` keeps today's meaning (`--to 1`).
+   It still always asks for approval, AI clients are still refused, and the audit entry records
+   the new and old fingerprints.
+3. **`pit reveal [SCOPE] NAME --version N`** reveals an earlier value. It uses the same op and
+   policy as reveal (`secret.reveal`): always asks for approval, refused to AI clients, audit
+   entry names the version and its fingerprint. A one-way (`hashed`) version cannot be revealed,
+   as today.
 4. **Retention stays at five earlier values.** Changing protection still clears the history,
    because the earlier values were stored the old way. Bundles and shares still carry no history.
 5. The docs say which command does what: `pit versions`/`pit rollback` for one secret,

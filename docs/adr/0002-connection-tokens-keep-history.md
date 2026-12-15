@@ -1,9 +1,9 @@
 # ADR-0002: Connection tokens keep their earlier values, like secrets do
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-11
-- Decided by: proposed by Claude, awaiting the user
-- Related: ADR-0001, `src/model.rs` (`Connection`), `src/ops.rs` (`conn_add`, `conn.rm`)
+- Decided by: the user (2026-12-14, 'fill in all the gaps'), design proposed by Claude
+- Related: ADR-0001, `src/model.rs` (`Connection`, `KeptToken`), `src/ops.rs` (`conn_add`, `conn.rm`), `src/versions.rs`
 
 ## Context
 
@@ -15,27 +15,33 @@ if the new token turns out to lack a scope, the working one has already been dro
 
 ## Decision
 
-1. `Connection` gains `token_history: Vec<Stored>` (`#[serde(default)]`, so existing vaults need
-   no migration). It holds up to five earlier tokens, newest first, sealed with the same
-   `connection:NAME` context as the current token, each with its fingerprint and `set_at`.
-2. When `conn.add` replaces a token-mode connection of the same name, the old token goes to the
-   front of `token_history`. Moving a connection to `cli` mode keeps the history, because the
-   earlier tokens are still valid ciphertext. `conn.rm` removes the history along with the
-   connection.
-3. `pit connection versions NAME` lists the current and earlier tokens: number, fingerprint,
-   account they verified as, when they were set. No values. Read-only: no approval, open to AI
-   clients.
-4. `pit connection rollback NAME [--to N]` makes an earlier token current, verifies it against the
-   service first (as `conn.add` does, unless `--skip-verify`), and records the swap in the audit
-   log. Always asks for approval and is refused to AI clients, the same as `conn.add`.
+1. `Connection` gains `token_history: Vec<KeptToken>` (`#[serde(default)]`, so existing vaults
+   need no migration). Each `KeptToken` is the sealed token (`Stored`, with its fingerprint and
+   `set_at`) plus the account it verified as. It holds up to five earlier tokens, newest first,
+   sealed with the same `connection:NAME` context as the current token.
+2. When `conn.add` replaces a token-mode connection of the same name and kind, the old token goes
+   to the front of `token_history`. Moving a connection to `cli` mode keeps the history, because
+   the earlier tokens are still valid ciphertext. Replacing it with a connection of another kind
+   starts a fresh history, because tokens for one service cannot push to another. `conn.rm`
+   removes the history along with the connection.
+3. `pit versions --connection NAME` (op `conn.versions`) lists the current and earlier tokens:
+   number (0 = current), fingerprint, account they verified as, when they were set. No values.
+   Read-only: no approval, open to AI clients, and listed over MCP alongside `secret.versions`.
+4. `pit rollback --connection NAME [--to N] [--skip-verify]` (op `conn.rollback`) makes an earlier
+   token current (default `--to 1`), verifies it against the service first with
+   `rail::verify_connection` (as `conn.add` does, unless `--skip-verify`), and records the swap,
+   with the new and old fingerprints, in the audit log. The token it replaces moves to the front
+   of the history, as with secrets (ADR-0001). Rolling back a connection in `cli` mode puts it
+   back in `token` mode. Always asks for approval and is refused to AI clients, the same as
+   `conn.add`.
 5. Earlier tokens are never revealed. Tokens are never revealed today, and this keeps it that way.
+6. Bundles carry no token history, the same as they carry no secret history.
 
 ## Consequences
 
 - Rotating a token can be undone in one step without touching any other part of the vault.
-- `Connection` needs the account each token verified as, so `account` moves into each kept entry
-  (or a small wrapper around `Stored`), so that a listing can show which identity an old token
-  belongs to.
+- The account each token verified as is kept in each `KeptToken`, so a listing can show which
+  identity an old token belongs to.
 - New ops `conn.versions` and `conn.rollback` go in `ops::dispatch`. `conn.rollback` goes in both
   policy lists, `conn.versions` in neither.
 - Keeping old tokens keeps live credentials in the vault longer. This is the same trade-off

@@ -130,14 +130,22 @@ fn apply_context(words: &mut Vec<String>, ctx: &str) {
     let takes_target = ["push", "diff", "ls", "list"];
     let takes_scope = [
         "set", "declare", "reveal", "view", "show", "get", "rm", "delete", "remove", "verify",
-        "rollback", "edit", "rotate",
+        "rollback", "edit", "rotate", "versions",
     ];
     let cmd = words[0].clone();
-    let positional: Vec<&String> = words
-        .iter()
-        .skip(1)
-        .filter(|w| !w.starts_with('-'))
-        .collect();
+    // The number after --to or --version is not a NAME; --connection names no scope.
+    let mut positional: Vec<&String> = vec![];
+    let mut words_iter = words.iter().skip(1);
+    while let Some(w) = words_iter.next() {
+        if ["--to", "--version", "--connection"].contains(&w.as_str()) {
+            words_iter.next();
+        } else if !w.starts_with('-') {
+            positional.push(w);
+        }
+    }
+    if words.iter().any(|w| w == "--connection") {
+        return;
+    }
     if (takes_target.contains(&cmd.as_str())
         && positional.first().map(|p| !p.contains('/')).unwrap_or(true))
         || (takes_scope.contains(&cmd.as_str()) && positional.len() == 1)
@@ -277,6 +285,20 @@ impl Helper for PitHelper {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_skips_version_numbers_and_connections() {
+        let w = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
+        let mut v = w("rollback KEY --to 3");
+        apply_context(&mut v, "myapp/production");
+        assert_eq!(v, w("rollback myapp/production KEY --to 3"));
+        let mut v = w("reveal KEY --version 2");
+        apply_context(&mut v, "myapp/production");
+        assert_eq!(v, w("reveal myapp/production KEY --version 2"));
+        let mut v = w("versions --connection fly");
+        apply_context(&mut v, "myapp/production");
+        assert_eq!(v, w("versions --connection fly"));
+    }
 
     #[test]
     fn unknown_command_help_points_to_reveal() {
