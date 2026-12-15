@@ -952,7 +952,8 @@ r = raw("conn.add", {"name": "gh-test", "kind": "github", "mode": "token", "toke
 check(r["ok"], "a connection can be made with a rotation period")
 sh(["edit", "--connection", "gh-test", "--rotate-every", "3d"])
 r = sh(["connections"])
-check(re.search(r"gh-test .*token 0d old · rotate in 2d", r.stdout) is not None, "pit connections shows the token's age and next rotation")
+# 3 days from now prints as 3d within the same second, 2d after it.
+check(re.search(r"gh-test .*token 0d old · rotate in [23]d", r.stdout) is not None, "pit connections shows the token's age and next rotation" + ("" if "rotate in" in r.stdout else " — got: " + r.stdout))
 r = sh(["due"])
 check("connection gh-test" in r.stdout, "pit due lists connection tokens")
 r = sh(["edit", "--connection", "gh-test", "--owner", "x"], ok=False)

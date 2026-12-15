@@ -33,7 +33,10 @@ Commands:
                 secrets)
   due           Secrets and tokens due for rotation, and secrets past or near their expiry
   rotate        Replace a secret's value: run its rotate command, or generate a new one
-  rollback      Put a secret's previous value back
+  rollback      Put a secret's previous value back (or an earlier one, or a connection's earlier
+                token)
+  versions      A secret's current and earlier values (or a connection's tokens): fingerprints and
+                dates, never values
   dest          Where a channel's secrets go
   connect       Delegate access to a service so The Pit can push there (vercel, github, fly)
   connections   List connections
@@ -42,6 +45,8 @@ Commands:
   diff          Compare what a channel holds with what each destination has (names only)
   absorb        Bring values a tool wrote into a rendered file back into the pit
   run           Run a program with a channel's secrets in its environment (nothing written to disk)
+  deploy-key    A server or CI job's own key for opening deploy bundles (no vault needed there)
+  team          Team channels shared with you: bring them in
   link          Link the current folder to a project/channel (writes .pit.toml, no secrets)
   log           The audit log: every push, reveal, unlock and change
   backup        Backups, bundles and remote backup targets
@@ -280,9 +285,12 @@ Manage channels (production, staging, development, …)
 Usage: pit channel <COMMAND>
 
 Commands:
-  add   Add a channel. Channels nest: PROJECT/production/eu/fra (missing parents are created)
-  edit  Change a channel's description, protection, inheritance or name
-  rm    Delete a channel and its secrets
+  add      Add a channel. Channels nest: PROJECT/production/eu/fra (missing parents are created)
+  edit     Change a channel's description, protection, inheritance or name
+  rm       Delete a channel and its secrets
+  share    Share a whole channel with teammates' vaults; every push keeps them in step
+  members  Who a channel is shared with, or whose channel this mirrors
+  unshare  Stop sending a channel to someone. Rotate what they already have
 
 Options:
   -h, --help  Print help
@@ -341,6 +349,51 @@ Arguments:
 Options:
       --recursive  Also delete every channel inside it
   -h, --help       Print help
+```
+
+### pit channel share
+
+```
+Share a whole channel with teammates' vaults; every push keeps them in step
+
+Usage: pit channel share [OPTIONS] --to <TO> <TARGET>
+
+Arguments:
+  <TARGET>  PROJECT/CHANNEL[/CHANNEL…]
+
+Options:
+      --to <TO>  A contact's name, their PIT-ID-…, or NAME=PIT-ID-… for someone new (repeatable)
+      --trust    Add someone who is not a contact yet (compare their `pit identity` first)
+  -h, --help     Print help
+```
+
+### pit channel members
+
+```
+Who a channel is shared with, or whose channel this mirrors
+
+Usage: pit channel members <TARGET>
+
+Arguments:
+  <TARGET>  PROJECT/CHANNEL[/CHANNEL…]
+
+Options:
+  -h, --help  Print help
+```
+
+### pit channel unshare
+
+```
+Stop sending a channel to someone. Rotate what they already have
+
+Usage: pit channel unshare --member <MEMBER> <TARGET>
+
+Arguments:
+  <TARGET>  PROJECT/CHANNEL[/CHANNEL…]
+
+Options:
+      --member <MEMBER>  The member to remove (name or PIT-ID-…)
+  -h, --help             Print help
 ```
 
 ## pit set
@@ -529,9 +582,11 @@ Arguments:
              .pit.toml)
 
 Options:
-      --copy       Copy to the clipboard (cleared automatically) instead of printing
-      --out <OUT>  Write to a file (0600) instead of printing
-  -h, --help       Print help
+      --copy               Copy to the clipboard (cleared automatically) instead of printing
+      --out <OUT>          Write to a file (0600) instead of printing
+      --version <VERSION>  Show an earlier value: a number from `pit versions` (0 is the current
+                           one)
+  -h, --help               Print help
 ```
 
 ## pit verify
@@ -580,16 +635,38 @@ Options:
 ## pit rollback
 
 ```
-Put a secret's previous value back
+Put a secret's previous value back (or an earlier one, or a connection's earlier token)
 
-Usage: pit rollback [ARGS]...
+Usage: pit rollback [OPTIONS] [ARGS]...
 
 Arguments:
   [ARGS]...  [SCOPE] NAME — scope is global, PROJECT or PROJECT/CHANNEL[/CHANNEL…] (defaults to
              .pit.toml)
 
 Options:
-  -h, --help  Print help
+      --to <TO>                  The version to make current, from `pit versions` (default 1, the
+                                 previous value)
+      --connection <CONNECTION>  Roll back this connection's token instead of a secret
+      --skip-verify              Do not check the earlier token with the service first (connections
+                                 only)
+  -h, --help                     Print help
+```
+
+## pit versions
+
+```
+A secret's current and earlier values (or a connection's tokens): fingerprints and dates, never
+values
+
+Usage: pit versions [OPTIONS] [ARGS]...
+
+Arguments:
+  [ARGS]...  [SCOPE] NAME — scope is global, PROJECT or PROJECT/CHANNEL[/CHANNEL…] (defaults to
+             .pit.toml)
+
+Options:
+      --connection <CONNECTION>  List this connection's tokens instead of a secret's values
+  -h, --help                     Print help
 ```
 
 ## pit dest
@@ -626,7 +703,7 @@ Arguments:
 
 Options:
       --kind <KIND>
-          Where it pushes: fly, vercel, github, dotenv, files or command
+          Where it pushes: fly, vercel, github, dotenv, files, command or deploy
 
           Possible values:
           - fly:         Fly.io app secrets (staged; they apply on the next deploy)
@@ -645,6 +722,8 @@ Options:
           - files:       each secret as its own file in a folder (keys, certificates, JSON
             credentials)
           - command:     pipe the secrets to a program on stdin (anything without a native adapter)
+          - deploy:      an encrypted bundle for one server or CI job's deploy key (`pit run
+            --bundle` opens it there)
 
       --set <SETS>
           key=value (repeatable). Values may reference channel secrets as {NAME}
@@ -679,7 +758,7 @@ Arguments:
 
 Options:
       --kind <KIND>
-          Where it pushes: fly, vercel, github, dotenv, files or command
+          Where it pushes: fly, vercel, github, dotenv, files, command or deploy
 
           Possible values:
           - fly:         Fly.io app secrets (staged; they apply on the next deploy)
@@ -698,6 +777,8 @@ Options:
           - files:       each secret as its own file in a folder (keys, certificates, JSON
             credentials)
           - command:     pipe the secrets to a program on stdin (anything without a native adapter)
+          - deploy:      an encrypted bundle for one server or CI job's deploy key (`pit run
+            --bundle` opens it there)
 
       --set <SETS>
           key=value (repeatable). Values may reference channel secrets as {NAME}
@@ -844,6 +925,7 @@ Options:
       --dry-run  Show what would happen; change nothing
       --force    Overwrite local files even if they hold values the pit does not
   -y, --yes      Push without asking first
+      --trust    Push to a deploy identity for the first time without asking (compare it first)
   -h, --help     Print help
 ```
 
@@ -882,16 +964,90 @@ Options:
 ```
 Run a program with a channel's secrets in its environment (nothing written to disk)
 
-Usage: pit run [OPTIONS] <COMMAND>...
+Usage: pit run [OPTIONS] [COMMAND]...
 
 Arguments:
-  <COMMAND>...  The program to run, and its arguments, after --
+  [COMMAND]...  The program to run, and its arguments, after --
 
 Options:
   -c, --channel <TARGET>  PROJECT/CHANNEL (defaults to .pit.toml)
       --only <ONLY>       Only these secrets (repeatable; same syntax as destination select)
       --dest <DEST>       Use a destination's selection
+      --bundle <BUNDLE>   Take the values from a deploy bundle instead of the vault (no vault or
+                          agent needed)
+      --key <KEY>         The deploy key for --bundle (default: PIT_DEPLOY_KEY, then
+                          ~/.config/pit/deploy.key)
+      --print-names       With --bundle: list what it holds (names only) and run nothing
   -h, --help              Print help
+```
+
+## pit deploy-key
+
+```
+A server or CI job's own key for opening deploy bundles (no vault needed there)
+
+Usage: pit deploy-key <COMMAND>
+
+Commands:
+  new   Make a key pair here and print its identity (PIT-ID-…) for `pit dest add … --kind deploy`
+  show  Print the identity of the deploy key in use, to compare with the vault that pushes to it
+
+Options:
+  -h, --help  Print help
+```
+
+### pit deploy-key new
+
+```
+Make a key pair here and print its identity (PIT-ID-…) for `pit dest add … --kind deploy`
+
+Usage: pit deploy-key new [OPTIONS]
+
+Options:
+      --out <OUT>  Where to write the private key (default ~/.config/pit/deploy.key); - prints it
+                   instead, for a CI secret
+      --force      Replace an existing key (bundles made for the old one stop opening)
+  -h, --help       Print help
+```
+
+### pit deploy-key show
+
+```
+Print the identity of the deploy key in use, to compare with the vault that pushes to it
+
+Usage: pit deploy-key show [OPTIONS]
+
+Options:
+      --key <KEY>  The key file (default: PIT_DEPLOY_KEY, then ~/.config/pit/deploy.key)
+  -h, --help       Print help
+```
+
+## pit team
+
+```
+Team channels shared with you: bring them in
+
+Usage: pit team <COMMAND>
+
+Commands:
+  pull  Bring in team channels shared with you, from the team target (also runs after unlock)
+
+Options:
+  -h, --help  Print help
+```
+
+### pit team pull
+
+```
+Bring in team channels shared with you, from the team target (also runs after unlock)
+
+Usage: pit team pull [OPTIONS]
+
+Options:
+      --accept         Also create mirrors for channels shared with you for the first time
+      --trust <TRUST>  Accept bundles from this identity, after comparing it with their `pit
+                       identity` (repeatable)
+  -h, --help           Print help
 ```
 
 ## pit link
