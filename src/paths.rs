@@ -154,7 +154,13 @@ pub fn private_dir(p: &Path) -> Result<()> {
         }
         // Rewriting an access list walks everything below it, so only when it is not private.
         let sid = crate::win::my_sid()?;
-        if sddl_owner_only(&crate::win::sddl_of(p)?, sid).1 {
+        if sddl_owner_only(
+            &crate::win::sddl_of(p)?,
+            sid,
+            crate::win::default_owner_sid().ok(),
+        )
+        .1
+        {
             return Ok(());
         }
         crate::win::make_private(p, true)?;
@@ -279,7 +285,11 @@ pub fn check_home_permissions() -> Result<()> {
     if !h.exists() {
         return Ok(());
     }
-    let (mine, private) = sddl_owner_only(&crate::win::sddl_of(&h)?, crate::win::my_sid()?);
+    let (mine, private) = sddl_owner_only(
+        &crate::win::sddl_of(&h)?,
+        crate::win::my_sid()?,
+        crate::win::default_owner_sid().ok(),
+    );
     if !mine {
         return Err(Error::Refused(format!(
             "{} is not owned by you",
@@ -306,22 +316,34 @@ pub fn home_is_private() -> bool {
     #[cfg(windows)]
     {
         match (crate::win::sddl_of(&h), crate::win::my_sid()) {
-            (Ok(sddl), Ok(sid)) => sddl_owner_only(&sddl, sid) == (true, true),
+            (Ok(sddl), Ok(sid)) => {
+                sddl_owner_only(&sddl, sid, crate::win::default_owner_sid().ok()) == (true, true)
+            }
             _ => false,
         }
     }
 }
 
-/// Reads an owner + access-list SDDL string: (owned by `sid`, protected list whose every
-/// allow entry is for `sid`). Deny entries narrow access, so they are fine.
+/// Reads an owner + access-list SDDL string: (owned by `sid` or by `default_owner`, the owner
+/// this process gives what it creates; protected list whose every allow entry is for `sid`).
+/// Deny entries narrow access, so they are fine. An elevated administrator's files are owned
+/// by BUILTIN\\Administrators, which SDDL writes as `BA`.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn sddl_owner_only(sddl: &str, sid: &str) -> (bool, bool) {
+fn sddl_owner_only(sddl: &str, sid: &str, default_owner: Option<&str>) -> (bool, bool) {
     let owner = sddl
         .strip_prefix("O:")
         .and_then(|r| r.split("D:").next())
         .unwrap_or("");
+    let alias = |s: &str| {
+        if s == "BA" {
+            "S-1-5-32-544".to_string()
+        } else {
+            s.to_string()
+        }
+    };
+    let mine = owner == sid || default_owner.is_some_and(|d| alias(owner) == alias(d));
     let Some(dacl) = sddl.split_once("D:").map(|(_, d)| d) else {
-        return (owner == sid, false);
+        return (mine, false);
     };
     let (flags, aces) = dacl.split_at(dacl.find('(').unwrap_or(dacl.len()));
     let mut private = flags.contains('P');
@@ -332,7 +354,7 @@ fn sddl_owner_only(sddl: &str, sid: &str) -> (bool, bool) {
             private = false;
         }
     }
-    (owner == sid, private)
+    (mine, private)
 }
 
 /// True when `p` sits inside a git work tree.
@@ -424,14 +446,21 @@ mod tests {
     #[test]
     fn owner_only_access_lists_are_recognised() {
         let ok = format!("O:{ME}D:P(A;OICI;FA;;;{ME})");
-        assert_eq!(sddl_owner_only(&ok, ME), (true, true));
+        assert_eq!(sddl_owner_only(&ok, ME, None), (true, true));
         let ai = format!("O:{ME}D:PAI(A;OICI;FA;;;{ME})(D;;FA;;;WD)");
-        assert_eq!(sddl_owner_only(&ai, ME), (true, true));
+        assert_eq!(sddl_owner_only(&ai, ME, None), (true, true));
         let inherited = format!("O:{ME}D:AI(A;OICI;FA;;;{ME})");
-        assert_eq!(sddl_owner_only(&inherited, ME), (true, false));
+        assert_eq!(sddl_owner_only(&inherited, ME, None), (true, false));
         let shared = format!("O:{ME}D:P(A;OICI;FA;;;{ME})(A;OICI;FR;;;BU)");
-        assert_eq!(sddl_owner_only(&shared, ME), (true, false));
+        assert_eq!(sddl_owner_only(&shared, ME, None), (true, false));
         let theirs = "O:S-1-5-21-9-9-9-500D:P(A;;FA;;;S-1-5-21-9-9-9-500)";
-        assert_eq!(sddl_owner_only(theirs, ME), (false, false));
+        assert_eq!(sddl_owner_only(theirs, ME, None), (false, false));
+        // An elevated administrator's own files are owned by Administrators (`BA`).
+        let elevated = format!("O:BAD:P(A;OICI;FA;;;{ME})");
+        assert_eq!(
+            sddl_owner_only(&elevated, ME, Some("S-1-5-32-544")),
+            (true, true)
+        );
+        assert_eq!(sddl_owner_only(&elevated, ME, Some(ME)), (false, true));
     }
 }

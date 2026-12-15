@@ -20,9 +20,9 @@ use windows_sys::Win32::Security::Authorization::{
     SetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::{
-    GetSecurityDescriptorDacl, GetTokenInformation, TokenUser, ACL, DACL_SECURITY_INFORMATION,
-    OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, SECURITY_ATTRIBUTES,
-    TOKEN_QUERY, TOKEN_USER,
+    GetSecurityDescriptorDacl, GetTokenInformation, TokenOwner, TokenUser, ACL,
+    DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+    SECURITY_ATTRIBUTES, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, CreateFileW, MoveFileExW, FILE_ATTRIBUTE_NORMAL, FILE_CREATION_DISPOSITION,
@@ -115,6 +115,52 @@ pub fn process_sid(pid: Option<u32>) -> io::Result<String> {
         }
         Ok(take_local_string(s))
     }
+}
+
+/// The owner this process gives what it creates, as a SID string. For a user it is the user;
+/// for an elevated administrator Windows makes it BUILTIN\\Administrators (S-1-5-32-544).
+pub fn default_owner_sid() -> io::Result<&'static str> {
+    static OWNER: OnceLock<String> = OnceLock::new();
+    if let Some(s) = OWNER.get() {
+        return Ok(s);
+    }
+    use std::os::windows::io::AsRawHandle;
+    let s = unsafe {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let token = owned(token)?;
+        let mut len = 0u32;
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenOwner,
+            std::ptr::null_mut(),
+            0,
+            &mut len,
+        );
+        if io::Error::last_os_error().raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) {
+            return Err(io::Error::last_os_error());
+        }
+        let mut buf = vec![0u64; (len as usize).div_ceil(8)];
+        if GetTokenInformation(
+            token.as_raw_handle(),
+            TokenOwner,
+            buf.as_mut_ptr() as *mut c_void,
+            len,
+            &mut len,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let owner = &*(buf.as_ptr() as *const TOKEN_OWNER);
+        let mut s: *mut u16 = std::ptr::null_mut();
+        if ConvertSidToStringSidW(owner.Owner, &mut s) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        take_local_string(s)
+    };
+    Ok(OWNER.get_or_init(|| s))
 }
 
 /// This process's user SID, looked up once.

@@ -84,3 +84,10 @@ around `pit run`, `setsid` when the CLI starts the agent, and the process facts 
   agent still starts on demand with any `pit` command.
 - The Windows code is compile-checked and clippy-checked from macOS; it runs only in the Windows CI
   job. The end-to-end suite (`tests/e2e.py`) stays Unix-only.
+
+## Addendum (2026-12-15): elevated administrators
+
+Run from an elevated prompt, Windows makes BUILTIN\Administrators, not the user, the owner of what
+`pit` creates. The ownership check therefore accepts the user's SID or the owner this process's
+token assigns by default (`TokenOwner`), and nothing else. A home folder some other account owns is
+still refused. Found by the first CI run on Windows, which runs elevated.
