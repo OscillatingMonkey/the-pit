@@ -65,7 +65,7 @@ try:
         return json.loads(data)
 
     r = sh(["agent"], ok=False)
-    check(r.returncode != 0 and "already running" in r.stderr, "a second agent is refused")
+    check(r.returncode != 0 and "already running" in r.stderr, "a second agent is refused" + ("" if "already running" in r.stderr else " — exit %s, stderr: %r" % (r.returncode, r.stderr)))
 
     r = raw("init", {"name": "smoke"}, {"password": PW})
     check(r.get("ok") and r["data"]["recovery_code"].startswith("PIT-R-"), "vault created")

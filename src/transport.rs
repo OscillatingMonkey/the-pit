@@ -81,9 +81,9 @@ mod windows {
     use std::time::Duration;
 
     use windows_sys::Win32::Foundation::{
-        ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
-        ERROR_PIPE_NOT_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
-        WAIT_TIMEOUT,
+        ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_PIPE_BUSY,
+        ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE,
+        INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE,
@@ -309,13 +309,23 @@ mod windows {
         pub fn bind(endpoint: &Path) -> io::Result<Listener> {
             let name = win::wide(endpoint);
             let first = instance(&name, true).map_err(|e| {
-                io::Error::new(
-                    e.kind(),
-                    format!(
-                        "cannot create {}: {e} (is another agent running?)",
-                        endpoint.display()
-                    ),
-                )
+                // FILE_FLAG_FIRST_PIPE_INSTANCE fails this way when an agent already owns the
+                // pipe, even one that did not answer the `in_use` probe.
+                let taken = matches!(
+                    e.raw_os_error(),
+                    Some(c) if c == ERROR_ACCESS_DENIED as i32 || c == ERROR_PIPE_BUSY as i32
+                );
+                if taken {
+                    io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!("an agent is already running at {}", endpoint.display()),
+                    )
+                } else {
+                    io::Error::new(
+                        e.kind(),
+                        format!("cannot create {}: {e}", endpoint.display()),
+                    )
+                }
             })?;
             Ok(Listener {
                 name,
