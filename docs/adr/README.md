@@ -17,3 +17,4 @@ One file per decision, numbered in order. Ids are never reused.
 | [ADR-0011](0011-rekey-replaces-the-vault-key.md) | Accepted | `pit rekey` replaces the vault key and re-encrypts everything, crash-safely |
 | [ADR-0012](0012-releases-run-in-ci-from-a-tag.md) | Accepted | Releases run in CI from a pushed tag; nothing is published from a laptop |
 | [ADR-0013](0013-e2e-builds-never-touch-the-login-keychain.md) | Accepted | End-to-end tests run on an `e2e` build that never touches the login Keychain |
+| [ADR-0014](0014-windows-port.md) | Accepted | `pit` runs on Windows, with Windows mechanisms in place of the Unix ones |
