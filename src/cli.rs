@@ -18,10 +18,16 @@ use crate::{backup, crypto, paths, presence, service, ui};
 
 mod upkeep;
 
+// ADR-0013: a test build says so in `pit --version`; the end-to-end suite refuses any other.
+#[cfg(feature = "e2e")]
+const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (e2e build)");
+#[cfg(not(feature = "e2e"))]
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 #[derive(Parser, Debug)]
 #[command(
     name = "pit",
-    version,
+    version = VERSION,
     about = "The Pit — an encrypted, local secrets vault with an integration rail.",
     long_about = "The Pit keeps your secrets encrypted on this machine and pushes them where they need to go.\n\nRun `pit` with no arguments for the interactive console. Start with `pit init`.",
     disable_help_subcommand = true

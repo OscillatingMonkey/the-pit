@@ -11,6 +11,11 @@ default-run = "pit"
 name = "pit"
 path = "src/main.rs"
 
+[features]
+# Test builds only (ADR-0013): keychain items live as files in PIT_HOME instead of the login
+# Keychain, so the end-to-end suite never prompts. Release builds must not enable it.
+e2e = []
+
 [dependencies]
 regex = "1"
 # Cryptography (RustCrypto, audited primitives only)

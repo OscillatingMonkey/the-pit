@@ -1,8 +1,11 @@
 """End-to-end tests for The Pit. Runs against a throwaway PIT_HOME, never ~/.the-pit.
 
     pip install pexpect
-    cargo build && python tests/e2e.py
-    PIT_BIN=target/release/pit python tests/e2e.py
+    cargo build --features e2e && python tests/e2e.py
+    cargo build --release --features e2e && PIT_BIN=target/release/pit python tests/e2e.py
+
+Binaries must be built with the e2e feature (ADR-0013): keychain items then stay in the
+throwaway PIT_HOME and macOS never asks for the login Keychain password.
 """
 import os, sys, json, re, subprocess, shutil, time, hmac, hashlib, struct, base64, stat
 import pexpect
@@ -14,6 +17,14 @@ PIT = os.environ.get("PIT_BIN", os.path.join(os.path.dirname(os.path.abspath(__f
 PW = "correct horse battery staple lantern"
 PW2 = "violet orbit cascade marmalade tundra"
 env = dict(os.environ, PIT_HOME=HOME, NO_COLOR="1")
+
+def require_test_keychain(binary):
+    if not os.path.exists(binary): return
+    v = subprocess.run([binary, "--version"], capture_output=True, text=True).stdout
+    if "(e2e build)" not in v:
+        sys.exit("%s was built without --features e2e; it would use the login Keychain "
+                 "and make macOS ask for your password. Rebuild with --features e2e." % binary)
+require_test_keychain(PIT)
 
 def SOCK(home):
     p = os.path.join(home, "run", "agent.sock")
