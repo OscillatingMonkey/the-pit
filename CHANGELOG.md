@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- `pit rekey` replaces the vault key: every sealed value and its earlier values, connection tokens,
+  the library, its earlier generations and the audit log are encrypted again under a new key. Your
+  password, recovery code (type it in to keep it, or get a new one) and Touch ID quick unlock keep
+  working, fingerprints stay the same, and a crash part way leaves the old vault or the new one,
+  never a mix. It asks for your password and second factor every time; AI clients cannot run it.
+  Snapshots taken before stay under the old key. See [docs/security.md](docs/security.md).
+- A vault written by a newer pit is refused with "upgrade pit" instead of being misread.
+  [docs/crypto-migration.md](docs/crypto-migration.md) describes how a future format change would
+  migrate, and CI checks its list of every use of a cryptographic crate.
 - License: AGPL-3.0-only, with a commercial license available for closed-source or hosted use
   ([COMMERCIAL.md](COMMERCIAL.md)). Contributions are accepted under the contributor agreement in
   [CLA.md](CLA.md). Versions up to 0.1.1 stay MIT.

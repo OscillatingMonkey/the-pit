@@ -104,6 +104,7 @@ const AI_REFUSED: &[&str] = &[
     "share.accept",
     "share.cancel",
     "contact.rm",
+    "rekey",
 ];
 
 const ALWAYS_APPROVE: &[&str] = &[
@@ -127,6 +128,7 @@ const ALWAYS_APPROVE: &[&str] = &[
     "secret.rm",
     "secret.rollback",
     "share.send",
+    "rekey",
 ];
 
 /// A scope is protected if a protected channel can see what is in it: the
@@ -242,6 +244,7 @@ fn describe(req: &Request) -> String {
             }
         }
         "emergency.export" => "EXPORT EVERY SECRET (emergency dump)".into(),
+        "rekey" => "re-encrypt the whole vault under a new key".into(),
         "secret.import" => format!(
             "import {} secret(s) into {pc}{}",
             req.args
@@ -719,6 +722,7 @@ pub fn dispatch(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value
             Ok(json!({"export_b64": crypto::b64e(&data), "encrypted": pass.is_some()}))
         }
 
+        "rekey" => crate::rekey::run(s, caller, req),
         "password.change" => {
             let new = Zeroizing::new(arg(req, "new_password")?.to_string());
             crate::cli::password_policy(&new, &s.lib.owner.name)?;

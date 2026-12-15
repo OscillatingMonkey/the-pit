@@ -655,6 +655,129 @@ p.send("reveal demo/development/\t"); p.expect("feature-x"); p.sendcontrol("u")
 p.sendline("exit"); p.expect(pexpect.EOF)
 check(True, "the console shows hints as you type and completes nested channels")
 
+# 21j. rekey (ADR-0011): a new vault key; every value, earlier value, generation, factor and
+# fingerprint survives, and a crash before or after the switch leaves one whole vault.
+HOMER = os.path.join(SP, "pit-home-rekey"); shutil.rmtree(HOMER, ignore_errors=True)
+envr = dict(env, PIT_HOME=HOMER)
+def shr(args, stdin=None, ok=True, e=None):
+    r = subprocess.run([PIT] + args, input=stdin, capture_output=True, env=e or envr, text=True, timeout=120)
+    if ok and r.returncode != 0:
+        print("FAILED:", args, r.stdout, r.stderr); sys.exit(1)
+    return r
+def spr(args, e=None):
+    return pexpect.spawn(PIT, args, env=e or envr, encoding="utf-8", timeout=90)
+def approvedr(args, pw):
+    p = spr(args)
+    if p.expect(["Password: ", pexpect.EOF]) == 0:
+        p.sendline(pw); p.expect(pexpect.EOF)
+    p.close()
+    if p.exitstatus != 0:
+        print("FAILED:", args, p.before); sys.exit(1)
+    return p.before
+def rawr(op, args, auth=None):
+    c = _s.socket(_s.AF_UNIX); c.connect(SOCK(HOMER))
+    c.sendall((json.dumps({"op": op, "args": args, "auth": auth, "client": "cli"}) + "\n").encode())
+    data = b""
+    while not data.endswith(b"\n"):
+        chunk = c.recv(65536)
+        if not chunk: break
+        data += chunk
+    return json.loads(data)
+def reveal_r(name, pw):
+    return approvedr(["reveal", "rk/dev", name], pw)
+def rekey(pw, rcode, e=None):
+    p = spr(["rekey"], e); p.expect("Password: "); p.sendline(pw)
+    p.expect(r"Recovery code \(Enter for a new one\): "); p.sendline(rcode)
+    return p
+p = spr(["init", "--name", "rk", "--no-touch-id"])
+p.expect("New password: "); p.sendline(PW); p.expect("Repeat it: "); p.sendline(PW)
+p.expect(r"(PIT-R-[0-9A-Z\-]+)"); rcode = p.match.group(1)
+p.expect("type the last group"); p.sendline(rcode.split("-")[-2]); p.expect(pexpect.EOF)
+approvedr(["settings", "approval_window_secs", "0"], PW)
+shr(["project", "add", "rk", "--channels", "dev"])
+shr(["set", "rk/dev", "TOKEN"], stdin="first-value\n")
+shr(["set", "rk/dev", "TOKEN"], stdin="second-value\n")
+shr(["set", "rk/dev", "PIN", "-p", "hashed"], stdin="1234\n")
+shr(["set", "rk/dev", "URL", "-p", "plain"], stdin="https://rk.test\n")
+r = rawr("conn.add", {"name": "flyrk", "kind": "fly", "token": "fly-token-rk", "skip_verify": True}, {"password": PW})
+check(r["ok"], "a connection token is stored before the rekey")
+gen_before = int(re.search(r"current generation (\d+)", shr(["history"]).stdout).group(1))
+listing = shr(["ls"]).stdout
+hdr_before = json.load(open(os.path.join(HOMER, "vault/header.json")))
+r = shr(["rekey"], ok=False)
+check(r.returncode != 0 and "terminal" in r.stderr, "rekey without a terminal is refused")
+c = _s.socket(_s.AF_UNIX); c.connect(SOCK(HOMER))
+c.sendall((json.dumps({"op": "rekey", "args": {}, "auth": {"password": PW}, "client": "mcp"}) + "\n").encode())
+ai = json.loads(c.recv(65536))
+check((ai.get("error") or {}).get("code") == "refused", "an AI client cannot rekey")
+p = rekey("wrong wrong wrong wrong", rcode); p.expect("denied"); p.expect(pexpect.EOF)
+check(json.load(open(os.path.join(HOMER, "vault/header.json"))) == hdr_before, "a wrong password changes nothing")
+time.sleep(1)
+p = rekey(PW, rcode)
+for step in ["checked your password", "checked your recovery code", "re-encrypted 3 sealed values", "earlier generation",
+             "re-encrypted the audit log", "wrapped the new key for: password, recovery code", "switched to the new key"]:
+    p.expect(step)
+p.expect("snapshots taken before now"); p.expect(pexpect.EOF); p.close()
+check(p.exitstatus == 0, "pit rekey prints each step and finishes")
+hdr = json.load(open(os.path.join(HOMER, "vault/header.json")))
+check(hdr["vault_id"] == hdr_before["vault_id"] and all(a["wrapped"] != b["wrapped"] for a in hdr["slots"] for b in hdr_before["slots"]), "every key slot is rewrapped; the vault id stays")
+check(not os.path.exists(os.path.join(HOMER, "vault/rekey")), "no staging folder is left behind")
+check(shr(["ls"]).stdout == listing, "after a rekey the listing and every fingerprint are unchanged")
+check("second-value" in reveal_r("TOKEN", PW), "a sealed value reveals after the rekey")
+check("match" in shr(["verify", "rk/dev", "PIN"], stdin="1234\n").stderr, "a one-way value still verifies")
+approvedr(["rollback", "rk/dev", "TOKEN"], PW)
+check("first-value" in reveal_r("TOKEN", PW), "an earlier value (sealed under the old key) rolls back after the rekey")
+approvedr(["history", "--restore", str(gen_before)], PW)
+check("second-value" in reveal_r("TOKEN", PW), "a generation saved before the rekey restores and opens")
+r = rawr("bundle.export", {"projects": ["rk"], "passphrase": PW2, "connections": True}, {"password": PW})
+check(r["ok"] and r["data"]["bundle_b64"], "the connection token opens after the rekey")
+r = shr(["log"])
+check("ALTERED" not in r.stderr and "rekey" in r.stdout, "the re-encrypted audit log verifies and records the rekey")
+shr(["lock"])
+p = spr(["unlock"]); p.expect("Password: "); p.sendline(PW); p.expect("unlocked"); p.expect(pexpect.EOF)
+check(True, "the password unlocks the rekeyed vault")
+# With an authenticator enrolled, rekey asks for a code too. Leaving the recovery code empty
+# issues a new one; the old one stops working.
+p = spr(["mfa", "totp"]); p.expect(r"enter this key by hand: ([A-Z2-7]+)"); sec_r = p.match.group(1)
+p.expect("Code shown in the app: "); p.sendline(totp(sec_r))
+p.expect("Password: "); p.sendline(PW); p.expect("authenticator enrolled"); p.expect(pexpect.EOF)
+time.sleep(31)
+p = rekey(PW, ""); p.expect("Authenticator code: "); p.sendline(totp(sec_r)); p.expect("checked your second factor")
+p.expect("a NEW recovery code"); p.expect(r"(PIT-R-[0-9A-Z\-]+)"); rcode2 = p.match.group(1)
+p.expect("Press Enter"); p.sendline(""); p.expect(pexpect.EOF)
+check(True, "rekey asks for the authenticator code when one is enrolled")
+p = spr(["mfa", "totp-off"]); p.expect("Authenticator code or password: "); p.sendline(PW); p.expect("authenticator removed"); p.expect(pexpect.EOF)
+shr(["lock"])
+p = spr(["recover"]); p.expect("Code: "); p.sendline(rcode); p.expect("denied"); p.expect(pexpect.EOF)
+time.sleep(1)
+p = spr(["recover"]); p.expect("Code: "); p.sendline(rcode2)
+p.expect("New password: "); p.sendline(PW2); p.expect("Repeat it: "); p.sendline(PW2); p.expect("password replaced"); p.expect(pexpect.EOF)
+check(True, "without the old recovery code a new one is issued, and it opens the vault")
+# A crash before the switch leaves the old vault; a crash after it is finished on the next open.
+listing = shr(["ls"]).stdout
+shr(["lock"]); shutdown(HOMER); time.sleep(1)
+hdr_before = json.load(open(os.path.join(HOMER, "vault/header.json")))
+p = spr(["unlock"], dict(envr, PIT_TEST_FAULT="rekey-before-commit")); p.expect("Password: "); p.sendline(PW2); p.expect(pexpect.EOF)
+p = rekey(PW2, rcode2, dict(envr, PIT_TEST_FAULT="rekey-before-commit")); p.expect(pexpect.EOF); p.close()
+check(p.exitstatus != 0 and json.load(open(os.path.join(HOMER, "vault/header.json"))) == hdr_before, "a crash before the switch leaves the old vault in place")
+time.sleep(1)
+p = spr(["unlock"]); p.expect("Password: "); p.sendline(PW2); p.expect("unlocked"); p.expect(pexpect.EOF)
+check(shr(["ls"]).stdout == listing and "second-value" in reveal_r("TOKEN", PW2), "the old vault opens after a crash before the switch")
+shr(["lock"]); shutdown(HOMER); time.sleep(1)
+p = spr(["unlock"], dict(envr, PIT_TEST_FAULT="rekey-after-commit")); p.expect("Password: "); p.sendline(PW2); p.expect(pexpect.EOF)
+p = rekey(PW2, rcode2, dict(envr, PIT_TEST_FAULT="rekey-after-commit")); p.expect(pexpect.EOF); p.close()
+check(p.exitstatus != 0 and os.path.exists(os.path.join(HOMER, "vault/rekey/plan.json")), "a crash right after the switch leaves a committed plan")
+time.sleep(1)
+p = spr(["unlock"]); p.expect("Password: "); p.sendline(PW2); p.expect("unlocked"); p.expect(pexpect.EOF)
+check(not os.path.exists(os.path.join(HOMER, "vault/rekey")) and json.load(open(os.path.join(HOMER, "vault/header.json"))) != hdr_before, "the next open finishes the switch")
+check(shr(["ls"]).stdout == listing and "second-value" in reveal_r("TOKEN", PW2), "the finished vault opens with every value")
+check("ALTERED" not in shr(["log"]).stderr, "the audit log verifies after a finished switch")
+shr(["lock"])
+p = spr(["recover"]); p.expect("Code: "); p.sendline(rcode2)
+p.expect("New password: "); p.sendline(PW); p.expect("Repeat it: "); p.sendline(PW); p.expect("password replaced"); p.expect(pexpect.EOF)
+check(True, "the recovery code opens the vault after a finished switch")
+shr(["lock"]); shutdown(HOMER); shutil.rmtree(HOMER, ignore_errors=True)
+
 # 22. destroy
 p = spawn(["emergency", "destroy"]); p.expect(r"Type (DESTROY [0-9a-f]+)"); phrase = p.match.group(1); p.sendline(phrase); p.expect("vault is gone"); p.expect(pexpect.EOF)
 check(not os.path.exists(os.path.join(HOME, "vault/header.json")), "destroy removes the vault")

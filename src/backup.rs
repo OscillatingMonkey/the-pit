@@ -482,20 +482,35 @@ pub fn content_id() -> Result<String> {
 }
 
 pub fn snapshot() -> Result<(String, Vec<u8>)> {
-    let h = crate::vault::Header::load()?;
-    let mut files = BTreeMap::new();
-    let mut sums = BTreeMap::new();
-    let mut generation = 0;
-    for rel in SNAPSHOT_FILES {
-        let p = paths::home().join(rel);
-        if let Ok(b) = fs::read(&p) {
-            if *rel == "vault/library.sealed" {
-                generation = crate::vault::generation_of(&b);
+    let mut attempt = 0;
+    let (h, files, sums, generation) = loop {
+        let h = crate::vault::Header::load()?;
+        let mut files = BTreeMap::new();
+        let mut sums = BTreeMap::new();
+        let mut generation = 0;
+        for rel in SNAPSHOT_FILES {
+            let p = paths::home().join(rel);
+            if let Ok(b) = fs::read(&p) {
+                if *rel == "vault/library.sealed" {
+                    generation = crate::vault::generation_of(&b);
+                }
+                sums.insert(rel.to_string(), crypto::sha256_hex(&b));
+                files.insert(rel.to_string(), crypto::b64e(&b));
             }
-            sums.insert(rel.to_string(), crypto::sha256_hex(&b));
-            files.insert(rel.to_string(), crypto::b64e(&b));
         }
-    }
+        // ADR-0011: a rekey moves its files into place header last, so an
+        // unchanged header and no rekey in flight mean the files belong together.
+        let header_now = fs::read(paths::header_path())
+            .map(|b| crypto::sha256_hex(&b))
+            .ok();
+        if !crate::vault::rekey_pending() && header_now.as_ref() == sums.get("vault/header.json") {
+            break (h, files, sums, generation);
+        }
+        attempt += 1;
+        if attempt == 3 {
+            return invalid("the vault changed while it was being backed up; try again");
+        }
+    };
     let created = now();
     let snap = Snapshot {
         format: SNAPSHOT_FORMAT.into(),
@@ -1523,7 +1538,7 @@ pub fn open_snapshot(
     }
     let pw = password.ok_or_else(|| {
         Error::Invalid(
-            "this backup is from a different vault; give the password it was made with (--password)".into(),
+            "this backup is from a different vault, or from before `pit rekey`; give the password it was made with (--password)".into(),
         )
     })?;
     let h: crate::vault::Header = serde_json::from_slice(&snap.file("vault/header.json")?)?;

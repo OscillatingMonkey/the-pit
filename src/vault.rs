@@ -9,6 +9,7 @@
 //!               used only together with Touch ID, for quick unlock
 //!
 //! Changing the password rewraps one slot; nothing else is re-encrypted.
+//! `pit rekey` replaces the vault key itself and re-encrypts everything (ADR-0011).
 
 use std::fs;
 
@@ -17,7 +18,7 @@ use zeroize::Zeroizing;
 
 use crate::crypto::{self, KdfParams, Key, Sealed};
 use crate::error::{Error, Result};
-use crate::model::{now, Library};
+use crate::model::{now, Library, LIBRARY_VERSION};
 use crate::{keychain, paths};
 
 pub const FORMAT: &str = "the-pit/1";
@@ -59,6 +60,7 @@ pub enum Unlocker<'a> {
 
 impl Header {
     pub fn load() -> Result<Header> {
+        finish_rekey()?;
         let raw = fs::read(paths::header_path()).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 Error::NotFound("no vault here — run `pit init`".into())
@@ -68,7 +70,10 @@ impl Header {
         })?;
         let h: Header = serde_json::from_slice(&raw)?;
         if h.format != FORMAT {
-            return Err(Error::Invalid(format!("unknown vault format {}", h.format)));
+            return Err(Error::Invalid(format!(
+                "this vault's format is {}, and this pit reads {FORMAT} — upgrade pit to open it",
+                h.format
+            )));
         }
         Ok(h)
     }
@@ -166,10 +171,64 @@ impl Header {
         Ok(())
     }
 
+    /// ADR-0011: the same vault with every slot wrapping a new vault key, so
+    /// each factor that opened the old key opens the new one. The recovery
+    /// slot can only be rewrapped with the recovery key itself; without it a
+    /// new recovery key is issued. The device slot is rewrapped with the key
+    /// already in the keychain, or dropped if the keychain does not give it.
+    pub fn rekeyed(&self, vmk: &Key, password: &[u8], recovery: Option<&[u8]>) -> Result<Rekeyed> {
+        if let Some(s) = self
+            .slots
+            .iter()
+            .find(|s| !["password", "recovery", "device"].contains(&s.kind.as_str()))
+        {
+            return Err(Error::Invalid(format!(
+                "this vault has a key slot of kind {} that this pit does not know — upgrade pit",
+                s.kind
+            )));
+        }
+        let mut h = Header {
+            slots: vec![],
+            ..self.clone()
+        };
+        h.set_password(vmk, password)?;
+        let mut out = Rekeyed {
+            header: h,
+            new_recovery: None,
+            device_dropped: false,
+        };
+        match recovery {
+            Some(rk) => {
+                let kek = Key::from_bytes(rk)?.derive("recovery-slot");
+                let slot = out.header.wrap("recovery", &kek, vmk, None);
+                out.header.slots.push(slot);
+            }
+            None if self.has("recovery") => out.new_recovery = Some(out.header.new_recovery(vmk)?),
+            None => {}
+        }
+        if self.has("device") {
+            match keychain::get(&self.device_account()) {
+                Ok(Some(dk)) => {
+                    let kek = Key::from_bytes(&dk)?.derive("device-slot");
+                    let slot = out.header.wrap("device", &kek, vmk, None);
+                    out.header.slots.push(slot);
+                }
+                _ => out.device_dropped = true,
+            }
+        }
+        Ok(out)
+    }
+
     pub fn disable_device(&mut self) -> Result<()> {
         self.slots.retain(|s| s.kind != "device");
         keychain::delete(&self.device_account())
     }
+}
+
+pub struct Rekeyed {
+    pub header: Header,
+    pub new_recovery: Option<Zeroizing<Vec<u8>>>,
+    pub device_dropped: bool,
 }
 
 /// Keys derived from the vault key, one per purpose.
@@ -191,10 +250,36 @@ impl Keys {
             vmk,
         }
     }
+
+    /// ADR-0011: a vault that has been rekeyed keeps its first fingerprint
+    /// key in the library, so fingerprints stay the same across rekeys.
+    pub fn adopt(&mut self, lib: &Library) -> Result<()> {
+        if let Some(fp) = &lib.fingerprint_key {
+            self.fp = Key::from_bytes(fp)?;
+        }
+        Ok(())
+    }
 }
 
 fn library_aad(vault_id: &str, generation: u64) -> Vec<u8> {
     format!("{FORMAT}|library|{vault_id}|{generation}").into_bytes()
+}
+
+/// Read a decrypted library, refusing one written by a newer pit: its fields
+/// may mean things this version would get wrong.
+fn parse_library(pt: &[u8]) -> Result<Library> {
+    #[derive(Deserialize)]
+    struct Version {
+        version: u32,
+    }
+    let v: Version = serde_json::from_slice(pt)?;
+    if v.version > LIBRARY_VERSION {
+        return Err(Error::Refused(format!(
+            "this vault's library is version {}, and this pit reads up to version {LIBRARY_VERSION} — upgrade pit to open it",
+            v.version
+        )));
+    }
+    Ok(serde_json::from_slice(pt)?)
 }
 
 fn generation_account(vault_id: &str) -> String {
@@ -270,7 +355,7 @@ pub fn load_library(h: &Header, keys: &Keys) -> Result<(Library, u64)> {
         &f.sealed,
         &library_aad(&h.vault_id, f.generation),
     )?;
-    let lib: Library = serde_json::from_slice(&pt)?;
+    let lib = parse_library(&pt)?;
     if let Some(min) = recorded_generation(h) {
         if f.generation < min {
             return Err(Error::Refused(format!(
@@ -286,6 +371,20 @@ pub fn load_library(h: &Header, keys: &Keys) -> Result<(Library, u64)> {
 /// Encrypt and write the library as a new generation; keep the previous one in history.
 pub fn save_library(h: &Header, keys: &Keys, lib: &Library, prev_generation: u64) -> Result<u64> {
     let generation = prev_generation + 1;
+    let bytes = library_bytes(h, keys, lib, generation)?;
+    let lp = paths::library_path();
+    if lp.exists() {
+        let hist = paths::history_dir().join(format!("library.{:08}.sealed", prev_generation));
+        let _ = fs::copy(&lp, &hist);
+        prune_history();
+    }
+    paths::write_private(&lp, &bytes)?;
+    record_generation(h, generation);
+    Ok(generation)
+}
+
+/// A library file's contents: the library sealed as one generation.
+pub fn library_bytes(h: &Header, keys: &Keys, lib: &Library, generation: u64) -> Result<Vec<u8>> {
     let pt = Zeroizing::new(serde_json::to_vec(lib)?);
     let sealed = crypto::seal(&keys.doc, &pt, &library_aad(&h.vault_id, generation));
     let file = LibraryFile {
@@ -294,15 +393,12 @@ pub fn save_library(h: &Header, keys: &Keys, lib: &Library, prev_generation: u64
         generation,
         sealed,
     };
-    let lp = paths::library_path();
-    if lp.exists() {
-        let hist = paths::history_dir().join(format!("library.{:08}.sealed", prev_generation));
-        let _ = fs::copy(&lp, &hist);
-        prune_history();
-    }
-    paths::write_private(&lp, &serde_json::to_vec(&file)?)?;
+    Ok(serde_json::to_vec(&file)?)
+}
+
+/// Note a library generation as the newest this computer has saved.
+pub fn note_generation(h: &Header, generation: u64) {
     record_generation(h, generation);
-    Ok(generation)
 }
 
 fn prune_history() {
@@ -347,7 +443,7 @@ pub fn open_library_bytes(vault_id: &str, keys: &Keys, bytes: &[u8]) -> Result<(
         ));
     }
     let pt = crypto::open(&keys.doc, &f.sealed, &library_aad(vault_id, f.generation))?;
-    Ok((serde_json::from_slice(&pt)?, f.generation))
+    Ok((parse_library(&pt)?, f.generation))
 }
 
 /// The generation number a library file carries (readable without keys).
@@ -364,7 +460,7 @@ pub fn load_generation(h: &Header, keys: &Keys, path: &std::path::Path) -> Resul
         &f.sealed,
         &library_aad(&h.vault_id, f.generation),
     )?;
-    Ok(serde_json::from_slice(&pt)?)
+    parse_library(&pt)
 }
 
 /// Crypto-shred: overwrite every key slot with random bytes, delete the vault,
@@ -406,5 +502,130 @@ fn overwrite_and_remove(p: &std::path::Path) {
     if let Ok(md) = fs::metadata(p) {
         let _ = paths::write_private(p, &crypto::random_bytes(md.len() as usize));
         let _ = fs::remove_file(p);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// rekey: ADR-0011
+
+// The new vault is written in full beside the old one, then committed by one
+// atomic write of the plan. Before the plan exists the old files are
+// untouched; once it exists every reader first moves the staged files into
+// place. Either way a crash leaves one whole vault, never a mix.
+
+const PLAN: &str = "plan.json";
+
+fn rekey_dir() -> std::path::PathBuf {
+    paths::vault_dir().join("rekey")
+}
+
+/// The files a rekey may replace, relative to $PIT_HOME.
+fn rekey_target_allowed(rel: &str) -> bool {
+    matches!(
+        rel,
+        "vault/header.json" | "vault/library.sealed" | "log/audit.log" | "log/anchor.sealed"
+    ) || rel
+        .strip_prefix("vault/history/library.")
+        .and_then(|r| r.strip_suffix(".sealed"))
+        .map(|g| !g.is_empty() && g.bytes().all(|b| b.is_ascii_digit()))
+        .unwrap_or(false)
+}
+
+/// Write the new vault beside the old one and commit to it. `files` pairs a
+/// path relative to $PIT_HOME with its new contents; they are moved into
+/// place in the order given, so the header goes last.
+pub fn stage_rekey(files: &[(String, Vec<u8>)]) -> Result<()> {
+    let dir = rekey_dir();
+    if dir.join(PLAN).exists() {
+        finish_rekey()?;
+    }
+    let _ = fs::remove_dir_all(&dir);
+    paths::new_private_dir(&dir)?;
+    let mut plan = vec![];
+    for (i, (rel, bytes)) in files.iter().enumerate() {
+        if !rekey_target_allowed(rel) {
+            return Err(Error::Invalid(format!("rekey cannot write {rel}")));
+        }
+        let name = format!("{i:04}");
+        paths::write_private(&dir.join(&name), bytes)?;
+        plan.push((name, rel.clone()));
+    }
+    if std::env::var("PIT_TEST_FAULT").as_deref() == Ok("rekey-before-commit") {
+        std::process::exit(86);
+    }
+    paths::write_private(&dir.join(PLAN), &serde_json::to_vec(&plan)?)?;
+    if std::env::var("PIT_TEST_FAULT").as_deref() == Ok("rekey-after-commit") {
+        std::process::exit(86);
+    }
+    finish_rekey()
+}
+
+/// True while a committed rekey has files still waiting to move into place.
+pub fn rekey_pending() -> bool {
+    rekey_dir().join(PLAN).exists()
+}
+
+/// Finish a committed rekey: move every staged file into place. Safe to run
+/// any number of times, and from more than one thread: a file already moved
+/// is simply no longer there.
+pub fn finish_rekey() -> Result<()> {
+    let dir = rekey_dir();
+    let raw = match fs::read(dir.join(PLAN)) {
+        Ok(r) => r,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let plan: Vec<(String, String)> = serde_json::from_slice(&raw)?;
+    for (name, rel) in &plan {
+        if !rekey_target_allowed(rel) || name.contains('/') {
+            return Err(Error::Invalid(format!(
+                "the rekey plan in {} names {rel}; refusing it",
+                dir.display()
+            )));
+        }
+        let to = paths::home().join(rel);
+        match fs::rename(dir.join(name), &to) {
+            Ok(()) => {
+                if let Some(d) = to.parent().and_then(|p| fs::File::open(p).ok()) {
+                    let _ = d.sync_all();
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    match fs::remove_file(dir.join(PLAN)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rekey_writes_only_vault_files() {
+        assert!(rekey_target_allowed("vault/header.json"));
+        assert!(rekey_target_allowed(
+            "vault/history/library.00000012.sealed"
+        ));
+        assert!(rekey_target_allowed("log/anchor.sealed"));
+        assert!(!rekey_target_allowed("vault/history/library..sealed"));
+        assert!(!rekey_target_allowed("vault/history/library.1/../x.sealed"));
+        assert!(!rekey_target_allowed("backup.toml"));
+        assert!(!rekey_target_allowed("../header.json"));
+    }
+
+    #[test]
+    fn newer_library_is_refused() {
+        let newer = format!(r#"{{"version":{}}}"#, LIBRARY_VERSION + 1);
+        match parse_library(newer.as_bytes()) {
+            Err(Error::Refused(m)) => assert!(m.contains("upgrade pit")),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
     }
 }

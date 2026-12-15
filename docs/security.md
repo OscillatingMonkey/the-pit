@@ -26,6 +26,29 @@ needs one, and a value cannot be swapped onto another secret undetected.
 Every identity also gets an **X25519 key pair**, so bundles and shared secrets can be encrypted to a
 specific person.
 
+## Changing the vault key
+
+`pit rekey` replaces the vault key itself (ADR-0011): a new random key, and everything that was
+encrypted under the old one encrypted again — every sealed value and its earlier values, connection
+tokens, the library, each earlier generation in `pit history`, and the audit log. Every slot is
+rewrapped, so the password, the recovery code (if you type it in; otherwise a new one is issued) and
+Touch ID quick unlock keep working. It asks for your password and second factor every time, and AI
+clients cannot run it.
+
+- **Crash-safe.** The new vault is written in full beside the old one, then committed by one atomic
+  write. A crash before that leaves the old vault; a crash after it is finished the next time the
+  vault is opened. There is never a mix of the two.
+- **Fingerprints stay the same.** The fingerprint key is carried over and kept in the library, so
+  `pit ls`, logs and push records still match.
+- **Snapshots taken before a rekey stay under the old key.** They are copies of the vault files,
+  so they open with the password and recovery code that were current when they were taken — which
+  is the current password if you have not changed it. If the old key may be exposed, change the
+  password too, and delete the old snapshots once a new one exists.
+- **Bundles** made before a rekey open with their passphrase or recipient key, not with the vault.
+
+How a future change of algorithm or file format would be rolled out is in
+[crypto-migration.md](crypto-migration.md).
+
 ## Sharing a secret
 
 `pit share` sends one secret to another vault ([sharing.md](sharing.md)). The recipient's agent makes
@@ -42,7 +65,7 @@ exchange with someone asks both sides to compare identity keys. AI clients can d
 | Password-based keys | Argon2id, RFC 9106 — 128 MiB, 3 passes, 4 lanes (above OWASP's minimum) |
 | Encryption | XChaCha20-Poly1305 (RFC 8439, extended nonce) — authenticated; random 192-bit nonces |
 | Key separation | HKDF-SHA256, RFC 5869 |
-| Fingerprints | HMAC-SHA256 under a vault-derived key — cannot be used to test guesses outside the vault |
+| Fingerprints | HMAC-SHA256 under a vault-derived key (kept across `pit rekey`) — cannot be used to test guesses outside the vault |
 | One-way secrets | Argon2id hash with per-secret salt; verified in constant time |
 | Second factor | RFC 6238 TOTP (replay-protected), and Apple LocalAuthentication (Touch ID / Watch) |
 | Recovery splitting | Shamir secret sharing over GF(2⁸), constant-time arithmetic |

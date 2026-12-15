@@ -185,6 +185,8 @@ pub enum Cmd {
     Recover,
     /// Change your password.
     Password,
+    /// Re-encrypt the whole vault under a new key; password, recovery code and Touch ID keep working.
+    Rekey,
     /// Second factors: Touch ID and authenticator codes.
     #[command(subcommand)]
     Mfa(MfaCmd),
@@ -1387,6 +1389,7 @@ pub fn run(cli: Cli) -> Result<i32> {
             )?;
             ui::ok("password changed");
         }
+        Cmd::Rekey => rekey()?,
         Cmd::Mfa(m) => mfa(m)?,
         Cmd::QuickUnlock { state } => {
             let on = on_off(&state)?;
@@ -2921,6 +2924,63 @@ fn unseal_file(file: &Path, out: Option<PathBuf>) -> Result<()> {
     }
     paths::write_private(&out, &data)?;
     ui::ok(&format!("unsealed → {} (0600)", out.display()));
+    Ok(())
+}
+
+/// `pit rekey` (ADR-0011). Asks the password every time, and the recovery
+/// code so it can keep working; the agent re-checks both.
+fn rekey() -> Result<()> {
+    if !tty() {
+        return invalid("`pit rekey` asks for your password — run it in a terminal");
+    }
+    ui::title("Re-encrypt the vault under a new key");
+    println!("Every sealed value, the library, its earlier generations and the audit log are");
+    println!(
+        "encrypted again under a new vault key. Your password and second factor stay the same."
+    );
+    println!("Enter your recovery code to keep it working; leave it empty to get a new one.\n");
+    let pw = prompt_hidden("Password: ")?;
+    let code = prompt_hidden("Recovery code (Enter for a new one): ")?;
+    let mut args = json!({});
+    if !code.trim().is_empty() {
+        args["recovery_code"] = json!(code.trim());
+    }
+    let mut unlocked = false;
+    let mut asked_code = false;
+    let r = loop {
+        ui::note("re-encrypting — this takes a few seconds");
+        match protocol::call(
+            "cli",
+            "rekey",
+            args.clone(),
+            Some(Auth::with_password(pw.to_string())),
+        ) {
+            Err(Error::Locked) if !unlocked => {
+                unlocked = true;
+                ui::note("the pit is locked");
+                unlock(&UnlockArgs {
+                    password: false,
+                    dur: None,
+                })?;
+            }
+            Err(Error::ApprovalRequired { methods, .. })
+                if !asked_code && methods.iter().any(|m| m == "totp") =>
+            {
+                asked_code = true;
+                args["code"] = json!(prompt_line("Authenticator code: ")?);
+            }
+            other => break other?,
+        }
+    };
+    for step in r["steps"].as_array().cloned().unwrap_or_default() {
+        ui::ok(step.as_str().unwrap_or(""));
+    }
+    for n in r["notes"].as_array().cloned().unwrap_or_default() {
+        ui::note(n.as_str().unwrap_or(""));
+    }
+    if r.get("recovery_code").is_some() {
+        show_recovery(&r)?;
+    }
     Ok(())
 }
 

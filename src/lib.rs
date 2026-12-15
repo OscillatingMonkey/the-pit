@@ -22,6 +22,7 @@ pub mod paths;
 pub mod presence;
 pub mod protocol;
 pub mod rail;
+pub mod rekey;
 pub mod resolve;
 pub mod s3;
 pub mod scan;
