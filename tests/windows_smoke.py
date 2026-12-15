@@ -25,7 +25,7 @@ def check(cond, msg):
     if not cond: sys.exit(1)
 
 def sh(args, stdin=None, ok=True):
-    r = subprocess.run([PIT] + args, input=stdin, capture_output=True, env=env, text=True, encoding="utf-8", errors="replace",
+    r = subprocess.run([PIT] + args, input=stdin, capture_output=True, env=env, text=True,
                        encoding="utf-8", errors="replace", timeout=120)
     if ok and r.returncode != 0:
         print("FAILED:", args, r.stdout, r.stderr); sys.exit(1)
