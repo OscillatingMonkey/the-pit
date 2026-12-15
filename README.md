@@ -25,8 +25,8 @@ pit push myapp/production                          # Touch ID to approve, then i
 ```
 
 > **Status: early (0.1).** The Pit is young and has not had an independent security audit. It is
-> built and tested on macOS (Apple Silicon); Linux builds but is less tested, and Touch ID and the
-> Keychain-backed protections are macOS-only. Keep an off-machine backup (it is automatic once you add
+> built and tested on macOS (Apple Silicon); Linux builds but is less tested. Touch ID is macOS-only;
+> on Linux the keyring-backed protections need a Secret Service (GNOME Keyring, KWallet or KeePassXC). Keep an off-machine backup (it is automatic once you add
 > a target) and report problems — see [SECURITY.md](SECURITY.md) for anything security-related.
 
 ---
@@ -41,7 +41,7 @@ This takes about ten minutes. It ends with The Pit running in the background, on
 
 | | Needed for | Install (macOS) |
 |---|---|---|
-| macOS (tested on Apple Silicon) or Linux | everything; Touch ID and the Keychain are macOS-only | — |
+| macOS (tested on Apple Silicon), Linux or Windows 10/11 (x86_64) | everything; Touch ID is macOS-only, and on Linux the OS keyring needs a Secret Service (GNOME Keyring, KWallet, KeePassXC) | — |
 | Homebrew **or** current stable Rust | installing `pit` | <https://brew.sh> or <https://rustup.rs> |
 | Xcode Command Line Tools | building from source (Homebrew and Cargo both compile it) | `xcode-select --install` |
 | `git` | `pit scan` (to tell committed files apart) | comes with the Command Line Tools |
@@ -84,6 +84,23 @@ pit --version
 
 You should see `pit 0.1.1`. If you installed both ways, `which pit` shows which one runs.
 
+**Option C — Windows**
+
+Download `pit-<version>-windows-x86_64.zip` from the
+[latest release](https://github.com/OscillatingMonkey/the-pit/releases/latest), check it, unpack
+it, and add the folder that holds `pit.exe` to your `PATH`:
+
+```powershell
+gh attestation verify pit-<version>-windows-x86_64.zip --repo OscillatingMonkey/the-pit
+Expand-Archive pit-<version>-windows-x86_64.zip -DestinationPath $env:LOCALAPPDATA\Programs
+```
+
+Or build it with `cargo install --path .` (Rust with the MSVC toolchain). On Windows the agent
+listens on a named pipe only you can open, files are protected by owner-only access lists, and the
+OS keyring is Windows Credential Manager. There is no Touch ID or quick unlock: use `pit mfa totp`
+for the second factor. `pit reveal --copy` and shell completion are not available on Windows yet.
+See [docs/security.md](docs/security.md#on-windows) and ADR-0014.
+
 ### 2. Create your vault
 
 ```sh
@@ -124,7 +141,7 @@ pit service install
 ```
 
 This starts The Pit's background agent now and at every login (a launchd agent on macOS,
-a systemd user service on Linux). Check it:
+a systemd user service on Linux, a scheduled task for your user on Windows). Check it:
 
 ```sh
 pit service status

@@ -61,7 +61,7 @@ jobs:
       - name: Scan Cargo.lock files
         run: |
           set +e
-          "$(go env GOPATH)/bin/osv-scanner" scan source --lockfile Cargo.lock --lockfile fuzz/Cargo.lock --format markdown > osv.md
+          "$(go env GOPATH)/bin/osv-scanner" scan source --config osv-scanner.toml --lockfile Cargo.lock --lockfile fuzz/Cargo.lock --format markdown > osv.md
           status=$?
           { echo '## OSV-Scanner'; cat osv.md; } >> "$GITHUB_STEP_SUMMARY"
           cat osv.md

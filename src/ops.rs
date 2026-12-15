@@ -15,7 +15,7 @@ use crate::model::{
 };
 use crate::protocol::Request;
 use crate::rail::{self, Item};
-use crate::{backup, codes, crypto, importer, resolve, share, totp, values, vault};
+use crate::{backup, codes, crypto, importer, resolve, share, totp, values, vault, versions};
 
 // ---------------------------------------------------------------------------
 // arguments
@@ -95,6 +95,7 @@ const AI_REFUSED: &[&str] = &[
     "backup.diff",
     "secret.verify",
     "secret.rollback",
+    "conn.rollback",
     "project.rm",
     "channel.rm",
     "secret.rm",
@@ -104,6 +105,13 @@ const AI_REFUSED: &[&str] = &[
     "share.accept",
     "share.cancel",
     "contact.rm",
+    "secret.rotate",
+    "secret.rotate_command",
+    "channel.share",
+    "channel.unshare",
+    "team.pull",
+    "rekey",
+    "follow.off",
 ];
 
 const ALWAYS_APPROVE: &[&str] = &[
@@ -126,8 +134,56 @@ const ALWAYS_APPROVE: &[&str] = &[
     "channel.rm",
     "secret.rm",
     "secret.rollback",
+    "conn.rollback",
     "share.send",
+    "secret.rotate",
+    "secret.rotate_command",
+    "channel.share",
+    "channel.unshare",
+    "rekey",
+    "follow.off",
 ];
+
+/// ADR-0008: what a vault that follows another machine (`pit follow`) still
+/// runs. These change nothing in the library; every other operation is refused
+/// there by `read_only`, so a new operation stays refused until it is listed.
+const FOLLOWER_OPS: &[&str] = &[
+    "tree",
+    "needs",
+    "identity",
+    "elevate",
+    "unelevate",
+    "secret.reveal",
+    "secret.verify",
+    "push",
+    "remote",
+    "run.env",
+    "log",
+    "bundle.export",
+    "emergency.export",
+    "settings.get",
+    "history.list",
+    "backup.diff",
+    "share.pending",
+    "share.check",
+    "contact.list",
+    "follow.off",
+    "secret.versions",
+    "conn.versions",
+    "secret.info",
+    "due",
+];
+
+/// Refuses every change on a following vault (ADR-0008). Runs before approval
+/// and dispatch for every operation that needs an open session.
+pub fn read_only(req: &Request) -> Result<()> {
+    match crate::follow::load() {
+        Some(f) if !FOLLOWER_OPS.contains(&req.op.as_str()) => {
+            Err(crate::follow::refusal(&f.label))
+        }
+        _ => Ok(()),
+    }
+}
 
 /// A scope is protected if a protected channel can see what is in it: the
 /// channel itself, a channel or project a protected channel inherits from, or
@@ -208,7 +264,18 @@ fn describe(req: &Request) -> String {
             };
             format!("push {pc} to {to}")
         }
-        "secret.reveal" => format!("reveal{name} from {pc}"),
+        "secret.reveal" => match u(req, "version").filter(|v| *v > 0) {
+            Some(v) => format!("reveal version {v} of{name} from {pc}"),
+            None => format!("reveal{name} from {pc}"),
+        },
+        "secret.rollback" => format!(
+            "roll{name} in {pc} back to version {}",
+            u(req, "to").unwrap_or(1)
+        ),
+        "conn.rollback" => format!(
+            "roll connection{name} back to token version {}",
+            u(req, "to").unwrap_or(1)
+        ),
         "share.send" => {
             let to = o(req, "request")
                 .and_then(|r| share::Request::decode(r).ok())
@@ -229,6 +296,21 @@ fn describe(req: &Request) -> String {
             }
         ),
         "run.env" => format!("load {pc} into a program's environment"),
+        "channel.share" => format!(
+            "send {pc} to {} on every push (team channel)",
+            strings(req, "to").join(", ")
+        ),
+        "channel.unshare" => format!("stop sending {pc} to {}", o(req, "member").unwrap_or("")),
+        "team.pull" => "bring in team channels shared with you".into(),
+        "dest.add" | "dest.edit" if o(req, "kind") == Some("deploy") => format!(
+            "{} destination {name} in {pc}: deploy bundles for {}",
+            if req.op == "dest.add" {
+                "add"
+            } else {
+                "change"
+            },
+            map(req, "config").get("id").cloned().unwrap_or_default()
+        ),
         "absorb" => format!(
             "absorb values from {pc} {}",
             o(req, "destination").unwrap_or("")
@@ -242,6 +324,7 @@ fn describe(req: &Request) -> String {
             }
         }
         "emergency.export" => "EXPORT EVERY SECRET (emergency dump)".into(),
+        "rekey" => "re-encrypt the whole vault under a new key".into(),
         "secret.import" => format!(
             "import {} secret(s) into {pc}{}",
             req.args
@@ -285,7 +368,9 @@ pub fn needs_approval(state: &Shared, caller: &Caller, req: &Request) -> Result<
         // A dry run sends nothing and shows only names, so it never asks.
         "push" => {
             !b(req, "dry_run").unwrap_or(false)
-                && (protected || (ai && lib.settings.ai_push_needs_approval))
+                && (protected
+                    || (ai && lib.settings.ai_push_needs_approval)
+                    || first_deploy(lib, req))
         }
         "absorb" => (protected || ai) && !b(req, "dry_run").unwrap_or(false),
         "run.env" => protected || lib.settings.run_needs_approval,
@@ -304,11 +389,23 @@ pub fn needs_approval(state: &Shared, caller: &Caller, req: &Request) -> Result<
         // Receiving is like `pit set`: a new value asks on protected scopes,
         // replacing an existing one always asks.
         "share.accept" => protected || b(req, "overwrite").unwrap_or(false),
+        // Refreshing mirrors already accepted asks nothing (ADR-0010); a new
+        // mirror or a newly trusted sender does.
+        "team.pull" => b(req, "accept_new").unwrap_or(false) || !strings(req, "trust").is_empty(),
         // Opening a receive window, reading who a share is from, listing and
         // closing windows, and listing contacts hand out no value.
         "share.request" | "share.open" | "share.pending" | "share.cancel" | "contact.list"
         | "contact.rm" => false,
+        // A rotation reminder changes no value and no destination.
+        "conn.edit" => ai,
+        // Listings of names, dates and fingerprints (ADR-0004, ADR-0005).
+        "due" | "secret.info" => false,
         _ => false,
+    };
+    let reason = if op == "push" && first_deploy(lib, req) {
+        format!("{reason} — including a deploy identity never pushed to before")
+    } else {
+        reason
     };
     Ok(if need { Some(reason) } else { None })
 }
@@ -512,6 +609,23 @@ pub fn dispatch(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value
 
         "secret.declare" | "secret.set" | "secret.generate" => secret_set(s, caller, req),
         "secret.edit" => secret_edit(s, caller, req),
+        "secret.info" => crate::rotation::info(
+            &s.lib,
+            &scope(req)?,
+            arg(req, "name")?,
+            caller.client == "mcp",
+        ),
+        "secret.rotate" => {
+            crate::rotation::rotate(s, &caller.actor, &scope(req)?, arg(req, "name")?)
+        }
+        "secret.rotate_command" => crate::rotation::set_command(
+            s,
+            &caller.actor,
+            &scope(req)?,
+            arg(req, "name")?,
+            o(req, "command").unwrap_or(""),
+        ),
+        "due" => Ok(crate::rotation::due(&s.lib, now(), u(req, "within_secs"))),
         "secret.rm" => {
             let sc = scope(req)?;
             let name = s_(req, "name")?;
@@ -559,21 +673,24 @@ pub fn dispatch(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value
                 .secrets(&sc)?
                 .get(&name)
                 .ok_or_else(|| Error::NotFound(format!("{name} in {sc}")))?;
-            let v = values::open(&s.keys, sec)?
-                .ok_or_else(|| Error::Invalid(format!("{name} is empty")))?;
+            let version = u(req, "version").unwrap_or(0) as usize;
+            let st = versions::pick(sec, version)?;
+            let v = values::open_stored(&s.keys, &sec.id, st)?;
+            let fp = st.fp.clone();
             let out = json!({
                 "name": name,
                 "value_b64": crypto::b64e(&v),
                 "is_text": std::str::from_utf8(&v).is_ok() && matches!(sec.kind, Kind::Text),
                 "filename": match &sec.kind { Kind::File { filename } => Some(filename.clone()), _ => None },
-                "fp": sec.fingerprint(),
+                "fp": fp,
+                "version": version,
                 "clipboard_secs": s.lib.settings.clipboard_secs,
             });
-            s.audit_strict(
-                "reveal",
-                &caller.actor,
-                json!({"scope": sc.to_string(), "name": name, "fp": sec.fingerprint()}),
-            )?;
+            let mut entry = json!({"scope": sc.to_string(), "name": name, "fp": fp});
+            if version > 0 {
+                entry["version"] = json!(version);
+            }
+            s.audit_strict("reveal", &caller.actor, entry)?;
             Ok(out)
         }
         "secret.verify" => {
@@ -601,23 +718,32 @@ pub fn dispatch(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value
                 .secrets_mut(&sc)?
                 .get_mut(&name)
                 .ok_or_else(|| Error::NotFound(format!("{name} in {sc}")))?;
-            if sec.history.is_empty() {
-                return Err(Error::Invalid(format!("{name} has no earlier value")));
-            }
-            let prev = sec.history.remove(0);
-            let cur = sec.value.replace(prev);
-            if let Some(c) = cur {
-                sec.history.insert(0, c);
-            }
+            let to = u(req, "to").unwrap_or(1) as usize;
+            let replaced = sec.fingerprint().map(String::from);
+            // History is cleared whenever protection changes, so every earlier value is
+            // stored the way the secret is now: no one-way value can surface here.
+            versions::promote(&mut sec.value, &mut sec.history, to, &name)?;
             sec.updated = now();
             let fp = sec.fingerprint().map(String::from);
             s.save()?;
             s.audit(
                 "secret.rollback",
                 &caller.actor,
-                json!({"scope": sc.to_string(), "name": name, "fp": fp}),
+                json!({"scope": sc.to_string(), "name": name, "to": to, "fp": fp, "replaced": replaced}),
             );
-            Ok(json!({"name": name, "fp": fp}))
+            Ok(json!({"name": name, "to": to, "fp": fp, "replaced": replaced}))
+        }
+        "secret.versions" => {
+            let sc = scope(req)?;
+            let name = s_(req, "name")?;
+            let sec = s
+                .lib
+                .secrets(&sc)?
+                .get(&name)
+                .ok_or_else(|| Error::NotFound(format!("{name} in {sc}")))?;
+            let mut out = versions::list_secret(sec);
+            out["scope"] = json!(sc.to_string());
+            Ok(out)
         }
 
         "dest.add" | "dest.edit" => dest_upsert(s, caller, req),
@@ -640,6 +766,22 @@ pub fn dispatch(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value
         }
 
         "conn.add" => conn_add(s, caller, req),
+        "conn.edit" => crate::rotation::conn_edit(
+            s,
+            &caller.actor,
+            arg(req, "name")?,
+            u(req, "rotate_every_secs"),
+        ),
+        "conn.versions" => {
+            let name = s_(req, "name")?;
+            let conn = s
+                .lib
+                .connections
+                .get(&name)
+                .ok_or_else(|| Error::NotFound(format!("connection {name}")))?;
+            Ok(versions::list_connection(conn))
+        }
+        "conn.rollback" => conn_rollback(s, caller, req),
         "conn.verify" => {
             let name = s_(req, "name")?;
             let conn = s
@@ -719,6 +861,7 @@ pub fn dispatch(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value
             Ok(json!({"export_b64": crypto::b64e(&data), "encrypted": pass.is_some()}))
         }
 
+        "rekey" => crate::rekey::run(s, caller, req),
         "password.change" => {
             let new = Zeroizing::new(arg(req, "new_password")?.to_string());
             crate::cli::password_policy(&new, &s.lib.owner.name)?;
@@ -754,7 +897,11 @@ pub fn dispatch(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value
         "mfa.touchid" => {
             let on = b(req, "enable").unwrap_or(true);
             if on && !crate::presence::available() {
-                return invalid("Touch ID is not available on this Mac");
+                return invalid(if cfg!(target_os = "macos") {
+                    "Touch ID is not available on this Mac"
+                } else {
+                    "Touch ID is not available on this platform"
+                });
             }
             s.lib.mfa.touch_id = on;
             s.save()?;
@@ -787,6 +934,13 @@ pub fn dispatch(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value
         }
         "device.set" => {
             let on = b(req, "enable").unwrap_or(true);
+            // ADR-0014: quick unlock is opened by Touch ID; Windows Hello is not supported.
+            #[cfg(windows)]
+            if on {
+                return invalid(
+                    "quick unlock is not available on this platform (it needs Touch ID)",
+                );
+            }
             if on {
                 s.header.enable_device(&s.keys.vmk)?;
             } else {
@@ -814,6 +968,15 @@ pub fn dispatch(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value
                 "ai_push_needs_approval" => st.ai_push_needs_approval = val == "true",
                 "run_needs_approval" => st.run_needs_approval = val == "true",
                 "approval_window_secs" => st.approval_window_secs = num()?.min(30 * 60),
+                "team_target" if val == "none" => st.team_target.clear(),
+                "team_target" => {
+                    let old = std::mem::replace(&mut st.team_target, val.trim().to_string());
+                    if let Err(e) = crate::team::target(&s.lib) {
+                        s.lib.settings.team_target = old;
+                        return Err(e);
+                    }
+                }
+                "follow_interval_secs" => st.follow_interval_secs = num()?.clamp(60, 86400),
                 _ => return invalid(format!("unknown setting {key}")),
             }
             s.save()?;
@@ -873,6 +1036,33 @@ pub fn dispatch(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value
         "share.send" => share_send(s, caller, req),
         "share.open" => share_open(s, req),
         "share.accept" => share_accept(s, caller, req),
+        "channel.share" => crate::team::share(
+            s,
+            &caller.actor,
+            arg(req, "project")?,
+            arg(req, "channel")?,
+            &strings(req, "to"),
+            b(req, "trust").unwrap_or(false),
+        ),
+        "channel.members" => crate::team::members(s, arg(req, "project")?, arg(req, "channel")?),
+        "channel.unshare" => crate::team::unshare(
+            s,
+            &caller.actor,
+            arg(req, "project")?,
+            arg(req, "channel")?,
+            arg(req, "member")?,
+        ),
+        "team.pull" => {
+            if b(req, "auto").unwrap_or(false) && s.lib.settings.team_target.is_empty() {
+                return Ok(json!({}));
+            }
+            crate::team::pull(
+                s,
+                &caller.actor,
+                b(req, "accept_new").unwrap_or(false),
+                &strings(req, "trust"),
+            )
+        }
         "contact.list" => Ok(
             json!({"contacts": s.lib.contacts.iter().map(|(id, c)| json!({"identity": id, "name": c.name, "added": fmt_time(c.added)})).collect::<Vec<_>>()}),
         ),
@@ -903,6 +1093,13 @@ pub fn dispatch(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value
             }
             Ok(report)
         }
+        "follow.off" => {
+            let f = crate::follow::load()
+                .ok_or_else(|| Error::NotFound("this vault is not following anything".into()))?;
+            crate::follow::remove()?;
+            s.audit("follow.off", &caller.actor, json!({"target": f.label}));
+            Ok(json!({"following": false, "target": f.label}))
+        }
         op => Err(Error::Invalid(format!("unknown operation {op}"))),
     }
 }
@@ -914,7 +1111,7 @@ fn s_(req: &Request, k: &str) -> Result<String> {
 /// Add a channel, and any channels above it that do not exist yet. A new
 /// channel named `production` is protected unless `protected` says otherwise.
 /// Returns the paths created, outermost first.
-fn add_channel_path(
+pub(crate) fn add_channel_path(
     project: &mut Project,
     path: &str,
     description: &str,
@@ -947,6 +1144,8 @@ pub fn new_channel(name: &str, description: &str, protected: bool) -> Channel {
         protected,
         secrets: BTreeMap::new(),
         destinations: BTreeMap::new(),
+        members: BTreeMap::new(),
+        mirror: None,
     }
 }
 
@@ -962,6 +1161,12 @@ pub fn new_secret(name: &str, protection: Protection, kind: Kind) -> Secret {
         history: vec![],
         created: now(),
         updated: now(),
+        rotate_every_secs: None,
+        rotate_command: None,
+        owner: String::new(),
+        used_by: vec![],
+        url: String::new(),
+        expires: None,
     }
 }
 
@@ -980,6 +1185,7 @@ pub fn secret_meta(sec: &Secret) -> Value {
         "fp": sec.fingerprint(),
         "updated": fmt_time(sec.updated),
         "versions": sec.history.len() + sec.value.is_some() as usize,
+        "due": crate::rotation::soonest(sec, now()),
     })
 }
 
@@ -1034,6 +1240,9 @@ fn tree(lib: &Library, only: Option<&str>) -> Value {
         "connections": lib.connections.values().map(|c| json!({
             "name": c.name, "kind": c.kind, "mode": c.mode, "account": c.account,
             "description": c.description, "verified": fmt_time(c.verified_at), "config": c.config,
+            "rotate_every_secs": c.rotate_every_secs,
+            "token_age_secs": now() - crate::rotation::token_set_at(c),
+            "rotate_in_secs": crate::rotation::conn_rotate_at(c).map(|t| t - now()),
         })).collect::<Vec<_>>(),
     })
 }
@@ -1069,7 +1278,7 @@ fn needs(lib: &Library, only: Option<&str>) -> Value {
 // ---------------------------------------------------------------------------
 // secrets
 
-fn generate(len: usize, charset: &str) -> Zeroizing<Vec<u8>> {
+pub(crate) fn generate(len: usize, charset: &str) -> Zeroizing<Vec<u8>> {
     let alphabet: &[u8] = match charset {
         "hex" => b"0123456789abcdef",
         "alnum" => b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
@@ -1329,6 +1538,7 @@ fn secret_edit(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value>
             valid_name("secret", n)?;
             sec.name = n.into();
         }
+        crate::rotation::apply_edit(&mut sec, &req.args)?;
         Ok(())
     })();
     let key = sec.name.clone();
@@ -1370,6 +1580,8 @@ fn dest_upsert(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value>
         select: vec![],
         config: BTreeMap::new(),
         connection: None,
+        pushed: BTreeMap::new(),
+        pushed_at: 0,
     });
     if let Some(k) = o(req, "kind") {
         d.kind = k.into();
@@ -1402,6 +1614,10 @@ fn dest_upsert(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value>
     if let Some(cn) = o(req, "connection") {
         d.connection = if cn.is_empty() { None } else { Some(cn.into()) };
     }
+    if let Some(id) = d.config.get("id").filter(|_| d.kind == "deploy") {
+        let id = crate::deploy::canonical_id(id)?;
+        d.config.insert("id".into(), id);
+    }
     let one_way = resolve::one_way_selected(&s.lib, &p, &c, &d);
     let out = json!({"name": d.name, "kind": d.kind, "address": rail::address(&d.kind, &d.config), "one_way": one_way});
     s.lib
@@ -1423,6 +1639,15 @@ fn conn_add(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value> {
     let kind = s_(req, "kind")?;
     let mode = o(req, "mode").unwrap_or("token").to_string();
     let config = map(req, "config");
+    // A reconnect replaces the token, not the reminder to replace it.
+    let rotate_every_secs = match u(req, "rotate_every_secs") {
+        Some(v) => crate::rotation::rotate_every(v)?,
+        None => s
+            .lib
+            .connections
+            .get(&name)
+            .and_then(|c| c.rotate_every_secs),
+    };
     let token = o(req, "token").map(|t| Zeroizing::new(t.trim().to_string()));
     let account = match mode.as_str() {
         "token" => {
@@ -1436,7 +1661,7 @@ fn conn_add(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value> {
             }
         }
         "cli" => {
-            let t = rail::cli_token(&kind)?;
+            let t = rail::cli_token(&kind, &config)?;
             rail::verify_connection(&kind, t.as_deref().map(|x| x.as_str()), &config)?
         }
         _ => return invalid("mode must be token or cli"),
@@ -1450,6 +1675,11 @@ fn conn_add(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value> {
         )?),
         _ => None,
     };
+    let token_history = versions::carried_history(
+        s.lib.connections.get(&name).cloned(),
+        &kind,
+        stored.as_ref().map(|t| t.fp.as_str()),
+    );
     let conn = Connection {
         name: name.clone(),
         kind: kind.clone(),
@@ -1460,6 +1690,8 @@ fn conn_add(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value> {
         config,
         created: now(),
         verified_at: now(),
+        rotate_every_secs,
+        token_history,
     };
     s.lib.connections.insert(name.clone(), conn);
     s.save()?;
@@ -1471,9 +1703,61 @@ fn conn_add(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value> {
     Ok(json!({"name": name, "kind": kind, "mode": mode, "account": account}))
 }
 
+/// Make an earlier token current, checked with the service first (ADR-0002).
+fn conn_rollback(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value> {
+    let name = s_(req, "name")?;
+    let to = u(req, "to").unwrap_or(1) as usize;
+    let skip_verify = b(req, "skip_verify").unwrap_or(false);
+    let conn = s
+        .lib
+        .connections
+        .get(&name)
+        .cloned()
+        .ok_or_else(|| Error::NotFound(format!("connection {name}")))?;
+    let mut current = versions::current_token(&conn);
+    let replaced = current.as_ref().map(|k| k.token.fp.clone());
+    let mut history = conn.token_history.clone();
+    versions::promote(
+        &mut current,
+        &mut history,
+        to,
+        &format!("connection {name}"),
+    )?;
+    let picked = current.ok_or_else(|| Error::Invalid("nothing to roll back to".into()))?;
+    let account = if skip_verify {
+        picked.account.clone()
+    } else {
+        let t = values::open_stored(&s.keys, &format!("connection:{name}"), &picked.token)?;
+        let t = Zeroizing::new(String::from_utf8_lossy(&t).into_owned());
+        rail::verify_connection(&conn.kind, Some(&t), &conn.config)?
+    };
+    let fp = picked.token.fp.clone();
+    let c = s
+        .lib
+        .connections
+        .get_mut(&name)
+        .ok_or_else(|| Error::NotFound(format!("connection {name}")))?;
+    c.mode = "token".into();
+    c.token = Some(picked.token);
+    c.account = account.clone();
+    c.token_history = history;
+    if !skip_verify {
+        c.verified_at = now();
+    }
+    s.save()?;
+    s.audit(
+        "conn.rollback",
+        &caller.actor,
+        json!({"connection": name, "to": to, "fp": fp, "replaced": replaced, "account": account, "verified": !skip_verify}),
+    );
+    Ok(
+        json!({"name": name, "to": to, "fp": fp, "replaced": replaced, "account": account, "verified": !skip_verify}),
+    )
+}
+
 fn conn_token(s: &Session, conn: &Connection) -> Result<Option<Zeroizing<String>>> {
     match conn.mode.as_str() {
-        "cli" => rail::cli_token(&conn.kind),
+        "cli" => rail::cli_token(&conn.kind, &conn.config),
         _ => match &conn.token {
             Some(st) => {
                 let v = values::open_stored(&s.keys, &format!("connection:{}", conn.name), st)?;
@@ -1555,21 +1839,26 @@ fn prepare(s: &Session, project: &str, channel: &str, d: &Destination) -> Result
             }
         }
         if token.is_none() {
-            let name = d.connection.clone().unwrap_or_else(|| d.kind.clone());
+            let ck = rail::connection_kind(&d.kind);
+            let name = d.connection.clone().unwrap_or_else(|| ck.to_string());
             match s.lib.connections.get(&name) {
                 Some(conn) => {
                     token = conn_token(s, conn)?;
                     conn_mode = conn.mode.clone();
                     conn_name = name;
                 }
-                None if d.kind == "fly" => {
+                None if rail::cli_fallback(&d.kind) => {
                     conn_mode = "cli".into();
-                    conn_name = "flyctl session".into();
+                    conn_name = if d.kind == "fly" {
+                        "flyctl session".into()
+                    } else {
+                        "kubectl config".into()
+                    };
                 }
                 None => {
                     return Err(Error::Invalid(format!(
-                        "destination {} needs a {} connection — run `pit connect {}`",
-                        d.name, d.kind, d.kind
+                        "destination {} needs a {ck} connection — run `pit connect {ck}`",
+                        d.name
                     )))
                 }
             }
@@ -1625,6 +1914,8 @@ fn push(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value> {
     let ch = s.lib.channel(&project, &channel)?;
     let protected = s.lib.channel_protected(&project, &channel);
     let wanted = strings(req, "destinations");
+    // ADR-0010: a push without named destinations also goes to the channel's members.
+    let to_members = wanted.is_empty() && !ch.members.is_empty();
     let dests: Vec<Destination> = if wanted.is_empty() {
         ch.destinations.values().cloned().collect()
     } else {
@@ -1637,12 +1928,16 @@ fn push(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value> {
             })
             .collect::<Result<_>>()?
     };
-    if dests.is_empty() {
+    if dests.is_empty() && !to_members {
         return invalid(format!(
             "{project}/{channel} has no destinations — add one with `pit dest add`"
         ));
     }
+    let seq = crate::team::next_seq(&s.lib);
+    let trust = b(req, "trust").unwrap_or(false);
+    let mut bundled = false;
     let mut results = vec![];
+    let mut recorded = false;
     for d in dests {
         // Logged before anything is sent: if the log cannot be written, nothing goes out.
         if !dry {
@@ -1653,9 +1948,40 @@ fn push(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value> {
                        "address": rail::address(&d.kind, &d.config)}),
             )?;
         }
-        let r = push_one(s, &project, &channel, protected, &d, dry, force);
+        let r = if d.kind == "deploy" {
+            crate::team::push_deploy(s, &project, &channel, &d, dry, trust, seq)
+        } else {
+            push_one(s, &project, &channel, protected, &d, dry, force)
+        };
         let (ok, value) = match r {
             Ok((v, keys, skipped, address, via)) => {
+                // ADR-0006: remember what this push sent, for `pit diff`.
+                if !dry {
+                    if let Some(dd) = s
+                        .lib
+                        .channel_mut(&project, &channel)?
+                        .destinations
+                        .get_mut(&d.name)
+                    {
+                        dd.pushed = keys
+                            .iter()
+                            .filter_map(|k| {
+                                Some((
+                                    k["name"].as_str()?.to_string(),
+                                    k["fp"].as_str()?.to_string(),
+                                ))
+                            })
+                            .collect();
+                        dd.pushed_at = now();
+                        recorded = true;
+                    }
+                }
+                if d.kind == "deploy" && !dry {
+                    bundled = true;
+                    if let Some(id) = v["identity"].as_str() {
+                        s.lib.deploy_ids.entry(id.to_string()).or_insert(now());
+                    }
+                }
                 s.audit(
                     "push",
                     &caller.actor,
@@ -1679,10 +2005,47 @@ fn push(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value> {
         };
         results.push(json!({"ok": ok, "result": value}));
     }
+    if to_members {
+        for (ok, value) in
+            crate::team::deliver(s, &caller.actor, &project, &channel, seq, dry, None)?
+        {
+            bundled |= ok && !dry;
+            results.push(json!({"ok": ok, "result": value}));
+        }
+    }
+    if bundled {
+        s.lib.bundle_seq = seq;
+    }
+    // A following vault is replaced by the main machine's snapshots (ADR-0008), so it keeps no
+    // push records of its own.
+    if (bundled || recorded) && crate::follow::load().is_none() {
+        s.save()?;
+    }
     Ok(json!({"project": project, "channel": channel, "dry_run": dry, "results": results}))
 }
 
-type PushOut = (Value, Vec<Value>, Vec<Value>, String, String);
+use crate::team::PushOut;
+
+/// Whether a push would reach a deploy identity for the first time (ADR-0009).
+fn first_deploy(lib: &Library, req: &Request) -> bool {
+    let (Some(p), Some(c)) = (o(req, "project"), o(req, "channel")) else {
+        return false;
+    };
+    let wanted = strings(req, "destinations");
+    lib.channel(p, c)
+        .map(|ch| {
+            ch.destinations.values().any(|d| {
+                d.kind == "deploy"
+                    && (wanted.is_empty() || wanted.contains(&d.name))
+                    && d.config
+                        .get("id")
+                        .and_then(|i| crate::deploy::canonical_id(i).ok())
+                        .map(|i| !lib.deploy_ids.contains_key(&i))
+                        .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false)
+}
 
 fn push_one(
     s: &Session,
@@ -1765,6 +2128,18 @@ fn remote(s: &Session, req: &Request) -> Result<Value> {
                 .filter(|x| x.secret.is_set())
                 .map(|x| x.deliver_as.clone())
                 .collect();
+            let current: Vec<crate::drift::Current> = selected
+                .iter()
+                .filter(|x| resolve::pushable(x.secret).is_ok())
+                .map(|x| crate::drift::Current {
+                    name: x.deliver_as.clone(),
+                    filename: match &x.secret.kind {
+                        Kind::File { filename } => Some(filename.clone()),
+                        Kind::Text => None,
+                    },
+                    fp: x.secret.fingerprint().unwrap_or("").to_string(),
+                })
+                .collect();
             let ctx = rail::Ctx {
                 project: &project,
                 channel: &channel,
@@ -1776,7 +2151,7 @@ fn remote(s: &Session, req: &Request) -> Result<Value> {
                 force: false,
             };
             let remote = rail::remote_names(&d.kind, &ctx)?;
-            Ok(match remote {
+            let mut entry = match remote {
                 Some(r) => json!({
                     "destination": d.name,
                     "address": rail::address(&d.kind, &ctx.config),
@@ -1787,7 +2162,9 @@ fn remote(s: &Session, req: &Request) -> Result<Value> {
                 None => {
                     json!({"destination": d.name, "address": rail::address(&d.kind, &ctx.config), "note": "this kind cannot be listed"})
                 }
-            })
+            };
+            crate::drift::annotate(&mut entry, s, d, &current, &ctx)?;
+            Ok(entry)
         })();
         out.push(entry.unwrap_or_else(|e| json!({"destination": d.name, "error": e.to_string()})));
     }
@@ -1903,6 +2280,8 @@ fn run_env(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value> {
             },
             config: BTreeMap::new(),
             connection: None,
+            pushed: BTreeMap::new(),
+            pushed_at: 0,
         },
     };
     let mut env = serde_json::Map::new();

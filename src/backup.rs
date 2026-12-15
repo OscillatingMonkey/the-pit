@@ -101,6 +101,7 @@ fn portable_project(s: &Session, p: &Project) -> Result<Project> {
 
 fn portable_connection(s: &Session, c: &Connection) -> Result<Connection> {
     let mut out = c.clone();
+    out.token_history.clear();
     if let Some(st) = &c.token {
         let v = values::open_stored(&s.keys, &format!("connection:{}", c.name), st)?;
         let mut st2 = st.clone();
@@ -285,6 +286,8 @@ fn open_bundle(s: &Session, data: &[u8], passphrase: Option<&str>) -> Result<Pay
 /// Re-seal portable values under this vault's keys.
 fn adopt_secret(s: &Session, sec: &mut Secret) -> Result<()> {
     sec.history.clear();
+    // ADR-0004: what `pit rotate` runs is only ever set in this vault, never taken from a bundle.
+    sec.rotate_command = None;
     if let Some(st) = sec.value.take() {
         sec.value = Some(match (&st.data, sec.protection) {
             (StoredData::Plain { bytes }, Protection::Sealed) => {
@@ -329,9 +332,12 @@ pub fn import_bundle(
                     dropped.push(format!("{pn}/{cn} → {} ({})", d.name, d.kind));
                 }
             } else {
-                for d in ch.destinations.values() {
+                for d in ch.destinations.values_mut() {
                     crate::model::valid_slug("destination", &d.name)?;
                     crate::rail::kind_info(&d.kind)?;
+                    // ADR-0006: fingerprints from another vault mean nothing here.
+                    d.pushed.clear();
+                    d.pushed_at = 0;
                 }
             }
         }
@@ -411,6 +417,7 @@ pub fn import_bundle(
         }
     }
     for (n, mut c) in std::mem::take(&mut p.connections) {
+        c.token_history.clear();
         if let Some(st) = c.token.take() {
             if let StoredData::Plain { bytes } = &st.data {
                 c.token = Some(values::store(
@@ -482,20 +489,35 @@ pub fn content_id() -> Result<String> {
 }
 
 pub fn snapshot() -> Result<(String, Vec<u8>)> {
-    let h = crate::vault::Header::load()?;
-    let mut files = BTreeMap::new();
-    let mut sums = BTreeMap::new();
-    let mut generation = 0;
-    for rel in SNAPSHOT_FILES {
-        let p = paths::home().join(rel);
-        if let Ok(b) = fs::read(&p) {
-            if *rel == "vault/library.sealed" {
-                generation = crate::vault::generation_of(&b);
+    let mut attempt = 0;
+    let (h, files, sums, generation) = loop {
+        let h = crate::vault::Header::load()?;
+        let mut files = BTreeMap::new();
+        let mut sums = BTreeMap::new();
+        let mut generation = 0;
+        for rel in SNAPSHOT_FILES {
+            let p = paths::home().join(rel);
+            if let Ok(b) = fs::read(&p) {
+                if *rel == "vault/library.sealed" {
+                    generation = crate::vault::generation_of(&b);
+                }
+                sums.insert(rel.to_string(), crypto::sha256_hex(&b));
+                files.insert(rel.to_string(), crypto::b64e(&b));
             }
-            sums.insert(rel.to_string(), crypto::sha256_hex(&b));
-            files.insert(rel.to_string(), crypto::b64e(&b));
         }
-    }
+        // ADR-0011: a rekey moves its files into place header last, so an
+        // unchanged header and no rekey in flight mean the files belong together.
+        let header_now = fs::read(paths::header_path())
+            .map(|b| crypto::sha256_hex(&b))
+            .ok();
+        if !crate::vault::rekey_pending() && header_now.as_ref() == sums.get("vault/header.json") {
+            break (h, files, sums, generation);
+        }
+        attempt += 1;
+        if attempt == 3 {
+            return invalid("the vault changed while it was being backed up; try again");
+        }
+    };
     let created = now();
     let snap = Snapshot {
         format: SNAPSHOT_FORMAT.into(),
@@ -584,6 +606,13 @@ pub fn restore_snapshot(data: &[u8]) -> Result<Option<PathBuf>> {
         paths::write_private(&p, &bytes)?;
         saved = Some(p);
     }
+    install_snapshot(&snap)?;
+    Ok(saved)
+}
+
+/// Write a checked snapshot's files over the vault and forget the recorded
+/// generation, so the (possibly older) library it holds opens.
+pub fn install_snapshot(snap: &Snapshot) -> Result<()> {
     for (rel, b) in &snap.files {
         let p = paths::home().join(rel);
         if let Some(parent) = p.parent() {
@@ -597,7 +626,7 @@ pub fn restore_snapshot(data: &[u8]) -> Result<Option<PathBuf>> {
             let _ = fs::remove_file(paths::home().join(rel));
         }
     }
-    Ok(saved)
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -923,7 +952,15 @@ fn is_snapshot_name(n: &str) -> bool {
 
 /// Snapshot file names held by a target, oldest first.
 pub fn list(t: &Target) -> Result<Vec<String>> {
-    let mut names: Vec<String> = match t.kind.as_str() {
+    let mut names = names_at(t)?;
+    names.retain(|n| is_snapshot_name(n));
+    names.sort_by_key(|n| parse_name(n).map(|(t, _)| t).unwrap_or(0));
+    Ok(names)
+}
+
+/// Every file name a target holds.
+fn names_at(t: &Target) -> Result<Vec<String>> {
+    Ok(match t.kind.as_str() {
         "dir" => match fs::read_dir(dir_of(t)?) {
             Ok(rd) => rd
                 .flatten()
@@ -960,16 +997,49 @@ pub fn list(t: &Target) -> Result<Vec<String>> {
                 .collect()
         }
         k => return invalid(format!("unknown backup target kind {k}")),
-    };
-    names.retain(|n| is_snapshot_name(n));
-    names.sort_by_key(|n| parse_name(n).map(|(t, _)| t).unwrap_or(0));
-    Ok(names)
+    })
 }
 
 pub fn fetch(t: &Target, name: &str) -> Result<Vec<u8>> {
     if !is_snapshot_name(name) || name.contains('/') {
         return invalid(format!("{name} is not a snapshot name"));
     }
+    fetch_raw(t, name)
+}
+
+/// A file name The Pit writes for other purposes (team channel bundles,
+/// ADR-0010): letters, digits, `-`, `_` and `.`, ending in `suffix`.
+fn is_named(name: &str, suffix: &str) -> bool {
+    name.ends_with(suffix)
+        && !name.starts_with('.')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+}
+
+/// File names ending in `suffix` held by a target.
+pub fn list_named(t: &Target, suffix: &str) -> Result<Vec<String>> {
+    let mut names = names_at(t)?;
+    names.retain(|n| is_named(n, suffix));
+    names.sort();
+    Ok(names)
+}
+
+pub fn fetch_named(t: &Target, name: &str, suffix: &str) -> Result<Vec<u8>> {
+    if !is_named(name, suffix) {
+        return invalid(format!("{name} is not a file The Pit wrote"));
+    }
+    fetch_raw(t, name)
+}
+
+pub fn remove_named(t: &Target, name: &str, suffix: &str) -> Result<()> {
+    if !is_named(name, suffix) {
+        return invalid(format!("{name} is not a file The Pit wrote"));
+    }
+    remove(t, name)
+}
+
+fn fetch_raw(t: &Target, name: &str) -> Result<Vec<u8>> {
     match t.kind.as_str() {
         "dir" => Ok(fs::read(dir_of(t)?.join(name))?),
         "ssh" => {
@@ -1116,18 +1186,14 @@ impl SyncLock {
             .truncate(false)
             .write(true)
             .open(paths::state_dir().join("backup.lock"))?;
-        use std::os::unix::io::AsRawFd;
-        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
+        f.lock()?;
         Ok(SyncLock(f))
     }
 }
 
 impl Drop for SyncLock {
     fn drop(&mut self) {
-        use std::os::unix::io::AsRawFd;
-        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+        let _ = self.0.unlock();
     }
 }
 
@@ -1523,7 +1589,7 @@ pub fn open_snapshot(
     }
     let pw = password.ok_or_else(|| {
         Error::Invalid(
-            "this backup is from a different vault; give the password it was made with (--password)".into(),
+            "this backup is from a different vault, or from before `pit rekey`; give the password it was made with (--password)".into(),
         )
     })?;
     let h: crate::vault::Header = serde_json::from_slice(&snap.file("vault/header.json")?)?;

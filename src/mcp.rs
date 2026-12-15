@@ -24,6 +24,11 @@ fn tools() -> Value {
         {"name": "pit_status", "description": "Whether The Pit is unlocked, and what is waiting for approval.", "inputSchema": {"type": "object", "properties": {}}},
         {"name": "pit_list", "description": "Projects, channels, secret names, descriptions, protection, set/empty state and fingerprints, plus destinations. Never values.",
          "inputSchema": {"type": "object", "properties": {"project": {"type": "string"}}}},
+        {"name": "pit_versions", "description": "A secret's current and earlier values (or, with connection, a connection's tokens): version number, fingerprint, when set, length or account. Never values. Restoring one is the person's call: `pit rollback ... --to N` in their terminal.",
+         "inputSchema": {"type": "object", "properties": {
+            "scope": {"type": "string", "description": "global, PROJECT, or PROJECT/CHANNEL"},
+            "name": {"type": "string", "description": "The secret"},
+            "connection": {"type": "string", "description": "A connection name, instead of scope and name"}}}},
         {"name": "pit_needs", "description": "Secrets that are declared but still have no value.", "inputSchema": {"type": "object", "properties": {"project": {"type": "string"}}}},
         {"name": "pit_declare", "description": "Declare a secret a project needs, with a description, and no value. The person fills it in with `pit set`.",
          "inputSchema": {"type": "object", "required": ["scope", "name"], "properties": {
@@ -44,6 +49,8 @@ fn tools() -> Value {
          "inputSchema": {"type": "object", "required": ["project", "channel"], "properties": pc}},
         {"name": "pit_scan", "description": "Look through a project folder for secrets that should live in The Pit (.env files, hard-coded keys, key files). Returns names, file:line places and whether each is committed to git. Never values, and never changes anything; the person imports with `pit scan <folder>`.",
          "inputSchema": {"type": "object", "required": ["folder"], "properties": {"folder": {"type": "string"}, "all": {"type": "boolean", "description": "Include ordinary settings too"}}}},
+        {"name": "pit_due", "description": "Secrets and connection tokens due for rotation, and secrets past or near the expiry their issuer set: overdue first, then upcoming. Names and dates only. Only the person can rotate (`pit rotate` in their terminal).",
+         "inputSchema": {"type": "object", "properties": {"within_days": {"type": "integer", "minimum": 0, "description": "How far ahead to look (default 14)"}}}},
         {"name": "pit_log", "description": "Recent audit log entries: pushes and where they went, reveals, unlocks.",
          "inputSchema": {"type": "object", "properties": {"project": {"type": "string"}, "event": {"type": "string"}, "limit": {"type": "integer"}}}}
     ])
@@ -60,6 +67,14 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
         "pit_status" => mcp("status", json!({}), None),
         "pit_list" => mcp("tree", json!({"project": a("project")}), None),
         "pit_needs" => mcp("needs", json!({"project": a("project")}), None),
+        "pit_versions" => match args.get("connection").and_then(|v| v.as_str()) {
+            Some(c) => mcp("conn.versions", json!({"name": c}), None),
+            None => mcp(
+                "secret.versions",
+                json!({"scope": a("scope"), "name": a("name")}),
+                None,
+            ),
+        },
         "pit_declare" => mcp(
             "secret.declare",
             json!({"scope": a("scope"), "name": a("name"), "description": a("description"), "protection": a("protection")}),
@@ -99,6 +114,11 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
         "pit_diff" => mcp(
             "remote",
             json!({"project": a("project"), "channel": a("channel")}),
+            None,
+        ),
+        "pit_due" => mcp(
+            "due",
+            json!({"within_secs": a("within_days").as_u64().map(|d| d * 86400)}),
             None,
         ),
         "pit_log" => mcp(

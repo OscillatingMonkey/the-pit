@@ -12,7 +12,7 @@ once per **slot**, and any one slot opens the vault:
 | --- | --- | --- |
 | password | Argon2id(your password) | every day |
 | recovery | your recovery code (256 random bits) | forgotten password; also resets factors |
-| device | a random key in the macOS Keychain, which the agent uses only after Touch ID confirms you | quick unlock |
+| device | a random key in the macOS Keychain, which the agent uses only after Touch ID confirms you | quick unlock (macOS only) |
 
 On top of the slots, a **second factor** is enforced after the password: Touch ID, or an RFC 6238
 authenticator code. Quick unlock (Touch ID alone) is only accepted if the password itself was used
@@ -25,6 +25,29 @@ needs one, and a value cannot be swapped onto another secret undetected.
 
 Every identity also gets an **X25519 key pair**, so bundles and shared secrets can be encrypted to a
 specific person.
+
+## Changing the vault key
+
+`pit rekey` replaces the vault key itself (ADR-0011): a new random key, and everything that was
+encrypted under the old one encrypted again — every sealed value and its earlier values, connection
+tokens, the library, each earlier generation in `pit history`, and the audit log. Every slot is
+rewrapped, so the password, the recovery code (if you type it in; otherwise a new one is issued) and
+Touch ID quick unlock keep working. It asks for your password and second factor every time, and AI
+clients cannot run it.
+
+- **Crash-safe.** The new vault is written in full beside the old one, then committed by one atomic
+  write. A crash before that leaves the old vault; a crash after it is finished the next time the
+  vault is opened. There is never a mix of the two.
+- **Fingerprints stay the same.** The fingerprint key is carried over and kept in the library, so
+  `pit ls`, logs and push records still match.
+- **Snapshots taken before a rekey stay under the old key.** They are copies of the vault files,
+  so they open with the password and recovery code that were current when they were taken — which
+  is the current password if you have not changed it. If the old key may be exposed, change the
+  password too, and delete the old snapshots once a new one exists.
+- **Bundles** made before a rekey open with their passphrase or recipient key, not with the vault.
+
+How a future change of algorithm or file format would be rolled out is in
+[crypto-migration.md](crypto-migration.md).
 
 ## Sharing a secret
 
@@ -42,14 +65,14 @@ exchange with someone asks both sides to compare identity keys. AI clients can d
 | Password-based keys | Argon2id, RFC 9106 — 128 MiB, 3 passes, 4 lanes (above OWASP's minimum) |
 | Encryption | XChaCha20-Poly1305 (RFC 8439, extended nonce) — authenticated; random 192-bit nonces |
 | Key separation | HKDF-SHA256, RFC 5869 |
-| Fingerprints | HMAC-SHA256 under a vault-derived key — cannot be used to test guesses outside the vault |
+| Fingerprints | HMAC-SHA256 under a vault-derived key (kept across `pit rekey`) — cannot be used to test guesses outside the vault |
 | One-way secrets | Argon2id hash with per-secret salt; verified in constant time |
 | Second factor | RFC 6238 TOTP (replay-protected), and Apple LocalAuthentication (Touch ID / Watch) |
 | Recovery splitting | Shamir secret sharing over GF(2⁸), constant-time arithmetic |
 | Recovery codes | Crockford base32 with a checksum, so typos are caught before any key is derived |
 | GitHub secrets | libsodium sealed boxes (X25519 + XSalsa20-Poly1305), as GitHub requires |
 | Shared secrets | `crypto_box` (X25519 + XSalsa20-Poly1305) to a one-time window key, inside a sealed box to the recipient's identity |
-| Transport | HTTPS only (rustls, Mozilla roots), no redirects; local IPC over a Unix socket |
+| Transport | HTTPS only (rustls, Mozilla roots), no redirects; local IPC over a Unix socket (Windows: a named pipe) |
 | Passwords | NIST SP 800-63B: length over composition rules; screened for guessability (zxcvbn); ≥ 12 characters and ≥ 10¹² estimated guesses |
 | Implementations | RustCrypto crates (`argon2`, `chacha20poly1305`, `hkdf`, `hmac`, `sha2`, `crypto_box`) — no hand-rolled primitives |
 
@@ -83,8 +106,10 @@ exchange with someone asks both sides to compare identity keys. AI clients can d
 - **Tamper-evident audit log.** Every entry is encrypted and chained to the previous one by SHA-256,
   and a sealed anchor plus a counter inside the library record the newest entry. `pit log` verifies
   the chain and reports the first altered, removed or cut-off entry.
-- **No silent rollback.** The newest library generation is recorded in the Keychain, outside the vault
-  folder; an older library file swapped in is refused (a deliberate `pit backup restore` resets it).
+- **No silent rollback.** The newest library generation is recorded in the OS keyring (the macOS
+  Keychain, or the Secret Service on Linux), outside the vault folder; an older library file swapped
+  in is refused (a deliberate `pit backup restore` resets it). A Linux machine with no Secret Service
+  has no such record; `pit doctor` says so.
 - **Bundles are untrusted input.** Imported names are validated, and a bundle's destinations and
   connections — where secrets get pushed — are only taken with `--with-destinations`.
 - **AI clients get no values.** The MCP server has no tool that returns one, and the agent refuses
@@ -98,6 +123,19 @@ exchange with someone asks both sides to compare identity keys. AI clients can d
   no unprotected channel writing to a protected channel's address, no Vercel production target from an
   unprotected channel. Destination settings can only be filled from `plain` secrets, so a sealed value
   never ends up in an address, a log line or an AI client's view.
+
+## On Windows
+
+The design is the same; these mechanisms stand in for the Unix ones (ADR-0014):
+
+| | macOS / Linux | Windows |
+|---|---|---|
+| Private files and folders | modes `0700` / `0600`, `0077` umask | an access list with one entry, full control for your user, not inherited from above; files are created with it and replaced with an atomic move. `pit` refuses a vault folder owned by someone else, and puts the owner-only list back if anyone was added |
+| Client ↔ agent | Unix socket `0600` in a `0700` folder; the agent checks the peer's uid | named pipe `\\.\pipe\the-pit-<hash of your SID and vault folder>` whose access list admits only your user, refusing remote clients. The agent checks each client's user SID; the client checks that the process serving the pipe runs as you before sending anything, and lets the agent identify it but never act as it |
+| OS keyring | macOS Keychain / Secret Service | Windows Credential Manager (generic credentials named `dev.thepit/<item>`) |
+| Login service | launchd / systemd user unit | a Task Scheduler task for your user, run in your logon session with least privilege |
+| Second factor | Touch ID or authenticator code | authenticator code only (`pit mfa totp`); no Touch ID and no quick unlock — Windows Hello is not supported |
+| Core dumps, debuggers | no core dumps; the agent refuses debuggers (macOS) or is not dumpable (Linux) | no equivalent is set: Windows writes no crash dumps unless configured to, and a process running as you can read the agent's memory |
 
 ## Malicious code running as you
 

@@ -16,10 +16,18 @@ use crate::model::Scope;
 use crate::protocol::{self, Auth};
 use crate::{backup, crypto, paths, presence, service, ui};
 
+mod upkeep;
+
+// ADR-0013: a test build says so in `pit --version`; the end-to-end suite refuses any other.
+#[cfg(feature = "e2e")]
+const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (e2e build)");
+#[cfg(not(feature = "e2e"))]
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 #[derive(Parser, Debug)]
 #[command(
     name = "pit",
-    version,
+    version = VERSION,
     about = "The Pit — an encrypted, local secrets vault with an integration rail.",
     long_about = "The Pit keeps your secrets encrypted on this machine and pushes them where they need to go.\n\nRun `pit` with no arguments for the interactive console. Start with `pit init`.",
     disable_help_subcommand = true
@@ -59,8 +67,10 @@ pub enum Cmd {
     /// Show projects, channels, secrets (names and fingerprints only) and destinations.
     #[command(visible_alias = "list")]
     Ls {
-        /// Only this project or PROJECT/CHANNEL[/CHANNEL…]
+        /// Only this project or PROJECT/CHANNEL[/CHANNEL…] (or global, with NAME)
         target: Option<String>,
+        /// One secret in TARGET: everything about it except its value.
+        name: Option<String>,
     },
     /// Secrets that are declared but still empty.
     Needs {
@@ -108,11 +118,44 @@ pub enum Cmd {
         #[arg(num_args = 1..=2)]
         args: Vec<String>,
     },
-    /// Put a secret's previous value back.
-    Rollback {
+    /// Secrets and tokens due for rotation, and secrets past or near their expiry.
+    Due {
+        /// How far ahead to look, e.g. 30d (default 14d).
+        #[arg(long, default_value = "14d")]
+        within: String,
+    },
+    /// Replace a secret's value: run its rotate command, or generate a new one.
+    Rotate {
         /// [SCOPE] NAME — scope is global, PROJECT or PROJECT/CHANNEL[/CHANNEL…] (defaults to .pit.toml)
         #[arg(num_args = 1..=2)]
         args: Vec<String>,
+        /// Then push to every destination that receives it, without asking.
+        #[arg(long)]
+        push: bool,
+    },
+    /// Put a secret's previous value back (or an earlier one, or a connection's earlier token).
+    Rollback {
+        /// [SCOPE] NAME — scope is global, PROJECT or PROJECT/CHANNEL[/CHANNEL…] (defaults to .pit.toml)
+        #[arg(num_args = 1..=2, required_unless_present = "connection")]
+        args: Vec<String>,
+        /// The version to make current, from `pit versions` (default 1, the previous value).
+        #[arg(long)]
+        to: Option<u64>,
+        /// Roll back this connection's token instead of a secret.
+        #[arg(long, conflicts_with = "args")]
+        connection: Option<String>,
+        /// Do not check the earlier token with the service first (connections only).
+        #[arg(long, requires = "connection")]
+        skip_verify: bool,
+    },
+    /// A secret's current and earlier values (or a connection's tokens): fingerprints and dates, never values.
+    Versions {
+        /// [SCOPE] NAME — scope is global, PROJECT or PROJECT/CHANNEL[/CHANNEL…] (defaults to .pit.toml)
+        #[arg(num_args = 1..=2, required_unless_present = "connection")]
+        args: Vec<String>,
+        /// List this connection's tokens instead of a secret's values.
+        #[arg(long, conflicts_with = "args")]
+        connection: Option<String>,
     },
 
     /// Where a channel's secrets go.
@@ -147,6 +190,12 @@ pub enum Cmd {
     },
     /// Run a program with a channel's secrets in its environment (nothing written to disk).
     Run(RunArgs),
+    /// A server or CI job's own key for opening deploy bundles (no vault needed there).
+    #[command(subcommand)]
+    DeployKey(DeployKeyCmd),
+    /// Team channels shared with you: bring them in.
+    #[command(subcommand)]
+    Team(TeamCmd),
     /// Link the current folder to a project/channel (writes .pit.toml, no secrets).
     Link {
         /// PROJECT or PROJECT/CHANNEL[/CHANNEL…] this folder uses
@@ -158,6 +207,8 @@ pub enum Cmd {
     /// Backups, bundles and remote backup targets.
     #[command(subcommand)]
     Backup(BackupCmd),
+    /// Keep this vault a read-only copy of another machine's, updated from its backups.
+    Follow(FollowArgs),
     /// Encrypt any file with a passphrase.
     Seal {
         /// The file to encrypt.
@@ -185,6 +236,8 @@ pub enum Cmd {
     Recover,
     /// Change your password.
     Password,
+    /// Re-encrypt the whole vault under a new key; password, recovery code and Touch ID keep working.
+    Rekey,
     /// Second factors: Touch ID and authenticator codes.
     #[command(subcommand)]
     Mfa(MfaCmd),
@@ -310,6 +363,14 @@ fn connect_kinds() -> PossibleValuesParser {
         PossibleValue::new("vercel").help("Vercel, with a token"),
         PossibleValue::new("github").help("GitHub, with a token or the gh CLI"),
         PossibleValue::new("fly").help("Fly.io, with a token or flyctl"),
+        PossibleValue::new("aws")
+            .help("AWS Secrets Manager and Parameter Store, with an access key or the aws CLI"),
+        PossibleValue::new("cloudflare").help("Cloudflare Workers, with an API token"),
+        PossibleValue::new("netlify").help("Netlify, with a personal access token"),
+        PossibleValue::new("railway").help("Railway, with an account token"),
+        PossibleValue::new("render").help("Render, with an API key"),
+        PossibleValue::new("supabase").help("Supabase, with an access token"),
+        PossibleValue::new("kubernetes").help("Kubernetes, with kubectl's configuration"),
     ])
 }
 
@@ -381,6 +442,21 @@ pub struct ReceiveArgs {
     /// Close a receive window now (by id), or all of them.
     #[arg(long, num_args = 0..=1, default_missing_value = "")]
     cancel: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct FollowArgs {
+    /// The main machine's backup target: dir:PATH, ssh:USER@HOST:PATH, rclone:REMOTE:PATH or a target name. Omitted: show what this vault follows.
+    #[arg(conflicts_with_all = ["now", "off"])]
+    target: Option<String>,
+    /// Check the target now and apply a newer snapshot.
+    #[arg(long, conflicts_with = "off")]
+    now: bool,
+    /// Stop following: this vault becomes independent and takes changes again (needs approval).
+    #[arg(long)]
+    off: bool,
+    #[arg(long, hide = true)]
+    quiet: bool,
 }
 
 #[derive(Args, Debug)]
@@ -484,6 +560,62 @@ pub enum ChannelCmd {
         #[arg(long)]
         recursive: bool,
     },
+    /// Share a whole channel with teammates' vaults; every push keeps them in step.
+    Share {
+        /// PROJECT/CHANNEL[/CHANNEL…]
+        target: String,
+        /// A contact's name, their PIT-ID-…, or NAME=PIT-ID-… for someone new (repeatable).
+        #[arg(long, required = true)]
+        to: Vec<String>,
+        /// Add someone who is not a contact yet (compare their `pit identity` first).
+        #[arg(long)]
+        trust: bool,
+    },
+    /// Who a channel is shared with, or whose channel this mirrors.
+    Members {
+        /// PROJECT/CHANNEL[/CHANNEL…]
+        target: String,
+    },
+    /// Stop sending a channel to someone. Rotate what they already have.
+    Unshare {
+        /// PROJECT/CHANNEL[/CHANNEL…]
+        target: String,
+        /// The member to remove (name or PIT-ID-…).
+        #[arg(long)]
+        member: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum DeployKeyCmd {
+    /// Make a key pair here and print its identity (PIT-ID-…) for `pit dest add … --kind deploy`.
+    New {
+        /// Where to write the private key (default ~/.config/pit/deploy.key); - prints it instead, for a CI secret.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Replace an existing key (bundles made for the old one stop opening).
+        #[arg(long)]
+        force: bool,
+    },
+    /// Print the identity of the deploy key in use, to compare with the vault that pushes to it.
+    Show {
+        /// The key file (default: PIT_DEPLOY_KEY, then ~/.config/pit/deploy.key).
+        #[arg(long)]
+        key: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum TeamCmd {
+    /// Bring in team channels shared with you, from the team target (also runs after unlock).
+    Pull {
+        /// Also create mirrors for channels shared with you for the first time.
+        #[arg(long)]
+        accept: bool,
+        /// Accept bundles from this identity, after comparing it with their `pit identity` (repeatable).
+        #[arg(long)]
+        trust: Vec<String>,
+    },
 }
 
 #[derive(Args, Debug)]
@@ -530,8 +662,29 @@ pub struct DeclareArgs {
 #[derive(Args, Debug)]
 pub struct EditArgs {
     /// [SCOPE] NAME — scope is global, PROJECT or PROJECT/CHANNEL[/CHANNEL…] (defaults to .pit.toml)
-    #[arg(num_args = 1..=2)]
+    #[arg(num_args = 1..=2, required_unless_present = "connection")]
     args: Vec<String>,
+    /// Edit this connection instead of a secret (takes --rotate-every only).
+    #[arg(long, conflicts_with = "args")]
+    connection: Option<String>,
+    /// How often to replace it, e.g. 90d; `off` to stop reminding.
+    #[arg(long)]
+    rotate_every: Option<String>,
+    /// The program `pit rotate` runs; it prints the new value. Empty to remove (needs approval).
+    #[arg(long)]
+    rotate_command: Option<String>,
+    /// Who to ask about it.
+    #[arg(long)]
+    owner: Option<String>,
+    /// What uses it (comma-separated).
+    #[arg(long, value_delimiter = ',')]
+    used_by: Option<Vec<String>>,
+    /// Where it is issued or managed.
+    #[arg(long)]
+    url: Option<String>,
+    /// When the issuer ends it: YYYY-MM-DD, or a time from today such as 90d; `off` to clear.
+    #[arg(long)]
+    expires: Option<String>,
     /// Its new name.
     #[arg(long)]
     rename: Option<String>,
@@ -557,6 +710,9 @@ pub struct RevealArgs {
     /// Write to a file (0600) instead of printing.
     #[arg(long)]
     out: Option<PathBuf>,
+    /// Show an earlier value: a number from `pit versions` (0 is the current one).
+    #[arg(long)]
+    version: Option<u64>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -587,7 +743,7 @@ pub struct DestArgs {
     target: String,
     /// The destination's name.
     name: String,
-    /// Where it pushes: fly, vercel, github, dotenv, files or command.
+    /// Where it pushes: fly, vercel, github, dotenv, files, command or deploy.
     #[arg(long, value_parser = dest_kinds())]
     kind: Option<String>,
     /// key=value (repeatable). Values may reference channel secrets as {NAME}.
@@ -596,7 +752,7 @@ pub struct DestArgs {
     /// Which secrets: *, tag:<t>, NAME, "NAME as ALIAS", global:NAME, !NAME (repeatable).
     #[arg(long)]
     select: Vec<String>,
-    /// The connection whose access it uses (default: the one named after its kind).
+    /// The connection whose access it uses (default: the one named after its kind; `aws` for aws-secrets and aws-ssm).
     #[arg(long)]
     connection: Option<String>,
     /// What it is for (shown in listings and to AI assistants).
@@ -606,21 +762,27 @@ pub struct DestArgs {
 
 #[derive(Args, Debug)]
 pub struct ConnectArgs {
-    /// vercel | github | fly
+    /// vercel | github | fly | aws | cloudflare | netlify | railway | render | supabase | kubernetes
     #[arg(value_parser = connect_kinds())]
     kind: Option<String>,
     /// A name for this connection (default: its kind).
     #[arg(long)]
     name: Option<String>,
-    /// Borrow the vendor CLI's own sign-in instead of storing a token (github, fly).
+    /// Borrow the vendor CLI's own sign-in instead of storing a token (github, fly, aws, kubernetes).
     #[arg(long)]
     use_cli: bool,
+    /// With --use-cli for aws: the AWS CLI profile to borrow (default: its default profile).
+    #[arg(long)]
+    profile: Option<String>,
     /// Vercel team id the token belongs to.
     #[arg(long)]
     team: Option<String>,
     /// Re-check an existing connection with its service.
     #[arg(long)]
     verify: Option<String>,
+    /// Remind you to replace the token this often, e.g. 90d (kept when you reconnect).
+    #[arg(long)]
+    rotate_every: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -638,6 +800,9 @@ pub struct PushArgs {
     /// Push without asking first.
     #[arg(short, long)]
     yes: bool,
+    /// Push to a deploy identity for the first time without asking (compare it first).
+    #[arg(long)]
+    trust: bool,
 }
 
 #[derive(Args, Debug)]
@@ -651,8 +816,17 @@ pub struct RunArgs {
     /// Use a destination's selection.
     #[arg(long)]
     dest: Option<String>,
+    /// Take the values from a deploy bundle instead of the vault (no vault or agent needed).
+    #[arg(long, conflicts_with_all = ["target", "only", "dest"])]
+    bundle: Option<PathBuf>,
+    /// The deploy key for --bundle (default: PIT_DEPLOY_KEY, then ~/.config/pit/deploy.key).
+    #[arg(long, requires = "bundle")]
+    key: Option<PathBuf>,
+    /// With --bundle: list what it holds (names only) and run nothing.
+    #[arg(long, requires = "bundle")]
+    print_names: bool,
     /// The program to run, and its arguments, after --
-    #[arg(trailing_var_arg = true, required = true)]
+    #[arg(trailing_var_arg = true, required_unless_present = "print_names")]
     command: Vec<String>,
 }
 
@@ -975,7 +1149,7 @@ fn new_password(name: &str) -> Result<Zeroizing<String>> {
     }
 }
 
-fn parse_duration(s: &str) -> Result<u64> {
+pub(crate) fn parse_duration(s: &str) -> Result<u64> {
     let s = s.trim();
     let (n, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()));
     let n: u64 = n
@@ -1172,7 +1346,11 @@ pub fn run(cli: Cli) -> Result<i32> {
             ui::ok(&format!("approved {ticket} — the requester can retry now"));
         }
 
-        Cmd::Ls { target } => ls(target.as_deref())?,
+        Cmd::Ls {
+            target,
+            name: Some(name),
+        } => upkeep::show(target.as_deref().unwrap_or(""), &name)?,
+        Cmd::Ls { target, name: None } => ls(target.as_deref())?,
         Cmd::Needs { project } => {
             let r = call("needs", json!({"project": project}))?;
             let list = r["empty"].as_array().cloned().unwrap_or_default();
@@ -1187,6 +1365,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                     ui::dim(e["description"].as_str().unwrap_or(""))
                 );
             }
+            upkeep::due_summary();
         }
         Cmd::Project(p) => project(p)?,
         Cmd::Channel(c) => channel(c)?,
@@ -1213,8 +1392,31 @@ pub fn run(cli: Cli) -> Result<i32> {
             )?;
             ui::ok(&format!("described {scope}:{name}"));
         }
+        Cmd::Edit(a) if a.connection.is_some() => upkeep::edit_connection(&a)?,
         Cmd::Edit(a) => {
             let (scope, name) = scope_name(&a.args)?;
+            // ADR-0004: the rotate command decides what runs, so it is set on its own, with approval.
+            if let Some(c) = &a.rotate_command {
+                call(
+                    "secret.rotate_command",
+                    json!({"scope": scope, "name": name, "command": c}),
+                )?;
+                ui::ok(&if c.trim().is_empty() {
+                    format!("{scope}:{name} has no rotate command now")
+                } else {
+                    format!("`pit rotate {scope} {name}` will run: {c}")
+                });
+            }
+            let extra = upkeep::edit_args(&a)?;
+            let only_command = a.rotate_command.is_some()
+                && extra.is_empty()
+                && a.rename.is_none()
+                && a.protection.is_none()
+                && a.tags.is_none()
+                && a.description.is_none();
+            if only_command {
+                return Ok(0);
+            }
             let mut args = json!({"scope": scope, "name": name});
             if let Some(r) = a.rename {
                 args["rename"] = json!(r);
@@ -1232,12 +1434,18 @@ pub fn run(cli: Cli) -> Result<i32> {
             if let Some(d) = a.description {
                 args["description"] = json!(d);
             }
+            for (k, v) in &extra {
+                args[k] = v.clone();
+            }
             let r = call("secret.edit", args)?;
+            let now_name = r["name"].as_str().unwrap_or("").to_string();
             ui::ok(&format!(
-                "{scope}:{} updated ({})",
-                r["name"].as_str().unwrap_or(""),
+                "{scope}:{now_name} updated ({})",
                 r["protection"].as_str().unwrap_or("")
             ));
+            if !extra.is_empty() {
+                upkeep::edit_summary(&scope, &now_name)?;
+            }
         }
         Cmd::Rm { args } => {
             let (scope, name) = scope_name(&args)?;
@@ -1271,14 +1479,53 @@ pub fn run(cli: Cli) -> Result<i32> {
                 return Ok(1);
             }
         }
-        Cmd::Rollback { args } => {
-            let (scope, name) = scope_name(&args)?;
-            let r = call("secret.rollback", json!({"scope": scope, "name": name}))?;
-            ui::ok(&format!(
-                "{name} is back to {}",
-                r["fp"].as_str().unwrap_or("")
-            ));
+        Cmd::Due { within } => upkeep::due(&within)?,
+        Cmd::Rotate { args, push } => return upkeep::rotate(&args, push),
+        Cmd::Rollback {
+            args,
+            to,
+            connection,
+            skip_verify,
+        } => {
+            let to = to.unwrap_or(1);
+            if let Some(name) = connection {
+                let r = call(
+                    "conn.rollback",
+                    json!({"name": name, "to": to, "skip_verify": skip_verify}),
+                )?;
+                ui::ok(&format!(
+                    "{name} is back to token {} → {}{}",
+                    r["fp"].as_str().unwrap_or(""),
+                    r["account"].as_str().unwrap_or(""),
+                    if skip_verify { " (not checked)" } else { "" }
+                ));
+                ui::note("the token it replaced is now version 1 — `pit versions --connection` lists them");
+            } else {
+                let (scope, name) = scope_name(&args)?;
+                let r = call(
+                    "secret.rollback",
+                    json!({"scope": scope, "name": name, "to": to}),
+                )?;
+                ui::ok(&format!(
+                    "{name} is back to {}",
+                    r["fp"].as_str().unwrap_or("")
+                ));
+                ui::note(&format!(
+                    "the value it replaced ({}) is now version 1",
+                    r["replaced"].as_str().unwrap_or("empty")
+                ));
+            }
         }
+        Cmd::Versions { args, connection } => match connection {
+            Some(name) => print_versions(&call("conn.versions", json!({"name": name}))?, true),
+            None => {
+                let (scope, name) = scope_name(&args)?;
+                print_versions(
+                    &call("secret.versions", json!({"scope": scope, "name": name}))?,
+                    false,
+                );
+            }
+        },
 
         Cmd::Dest(d) => dest(d)?,
         Cmd::Connect(a) => connect(a)?,
@@ -1286,16 +1533,19 @@ pub fn run(cli: Cli) -> Result<i32> {
             let r = call("tree", json!({}))?;
             let list = r["connections"].as_array().cloned().unwrap_or_default();
             if list.is_empty() {
-                ui::note("no connections yet — `pit connect vercel|github|fly`");
+                ui::note(
+                    "no connections yet — `pit connect KIND` (`pit connect --help` lists them)",
+                );
             }
             for c in list {
                 println!(
-                    "  {:<20} {:<8} {:<6} {:<40} verified {}",
+                    "  {:<20} {:<10} {:<6} {:<40} verified {}{}",
                     c["name"].as_str().unwrap_or(""),
                     c["kind"].as_str().unwrap_or(""),
                     c["mode"].as_str().unwrap_or(""),
                     c["account"].as_str().unwrap_or(""),
-                    c["verified"].as_str().unwrap_or("")
+                    c["verified"].as_str().unwrap_or(""),
+                    upkeep::token_age(&c)
                 );
             }
         }
@@ -1345,6 +1595,8 @@ pub fn run(cli: Cli) -> Result<i32> {
             }
         }
         Cmd::Run(a) => return run_with_env(a),
+        Cmd::DeployKey(d) => deploy_key(d)?,
+        Cmd::Team(TeamCmd::Pull { accept, trust }) => team_pull(accept, &trust)?,
         Cmd::Link { target } => {
             let (p, c) = target_or_link(Some(&target))?;
             let path = std::env::current_dir()?.join(".pit.toml");
@@ -1387,6 +1639,7 @@ pub fn run(cli: Cli) -> Result<i32> {
             )?;
             ui::ok("password changed");
         }
+        Cmd::Rekey => rekey()?,
         Cmd::Mfa(m) => mfa(m)?,
         Cmd::QuickUnlock { state } => {
             let on = on_off(&state)?;
@@ -1467,6 +1720,7 @@ pub fn run(cli: Cli) -> Result<i32> {
         }
         Cmd::Service { action } => service::cmd(&action)?,
         Cmd::Doctor => return doctor(),
+        Cmd::Follow(a) => return follow(a),
         Cmd::Mcp => crate::mcp::serve()?,
         Cmd::McpConfig => {
             let exe = paths::self_exe();
@@ -1579,6 +1833,7 @@ pub fn unlock(a: &UnlockArgs) -> Result<()> {
                     "unlocked for {}",
                     ui::dur(r["expires_in"].as_u64().unwrap_or(0))
                 ));
+                after_unlock();
                 return Ok(());
             }
             Err(Error::Refused(m)) => ui::note(&m),
@@ -1613,7 +1868,17 @@ pub fn unlock(a: &UnlockArgs) -> Result<()> {
         "unlocked for {}",
         ui::dur(r["expires_in"].as_u64().unwrap_or(0))
     ));
+    after_unlock();
     Ok(())
+}
+
+/// Refresh team channels already accepted (ADR-0010). Says nothing unless
+/// something changed or needs a decision; a failure is a warning, not an error.
+fn after_unlock() {
+    match protocol::call("cli", "team.pull", json!({"auto": true}), None) {
+        Ok(r) => print_team_pull(&r, true),
+        Err(e) => ui::warn(&format!("team channels were not refreshed: {e}")),
+    }
 }
 
 fn recover() -> Result<()> {
@@ -1679,10 +1944,14 @@ fn status() -> Result<()> {
     } else {
         println!("locked — `pit unlock`");
     }
+    if let Some(f) = r.get("following").filter(|f| f.is_object()) {
+        println!("  {}", following_line(f));
+    }
     let pending = r["pending_approvals"].as_u64().unwrap_or(0);
     if pending > 0 {
         ui::warn(&format!("{pending} request(s) waiting — `pit approvals`"));
     }
+    upkeep::due_line(&r["due"]);
     if let Some((p, l)) = find_link() {
         println!(
             "  this folder → {}/{} ({})",
@@ -1960,6 +2229,74 @@ fn channel(c: ChannelCmd) -> Result<()> {
                 ui::ok("deleted");
             }
         }
+        ChannelCmd::Share { target, to, trust } => {
+            let (p, n) = target_or_link(Some(&target))?;
+            let r = call(
+                "channel.share",
+                json!({"project": p, "channel": n, "to": to, "trust": trust}),
+            )?;
+            for m in r["added"].as_array().cloned().unwrap_or_default() {
+                ui::ok(&format!(
+                    "{p}/{n} is shared with {} ({})",
+                    m["name"].as_str().unwrap_or(""),
+                    m["identity"].as_str().unwrap_or("")
+                ));
+            }
+            print_push(&r, false);
+            ui::note("every `pit push` of this channel sends them the current values; they run `pit team pull --accept` once");
+        }
+        ChannelCmd::Members { target } => {
+            let (p, n) = target_or_link(Some(&target))?;
+            let r = call("channel.members", json!({"project": p, "channel": n}))?;
+            if let Some(m) = r["mirror"].as_object() {
+                println!(
+                    "{p}/{n} is a read-only copy of {}'s channel ({})",
+                    m["from_name"].as_str().unwrap_or(""),
+                    m["from"].as_str().unwrap_or("")
+                );
+                println!(
+                    "  {}",
+                    ui::dim(&format!(
+                        "bundle {}, received {}",
+                        m["seq"],
+                        m["received"].as_str().unwrap_or("")
+                    ))
+                );
+            }
+            let list = r["members"].as_array().cloned().unwrap_or_default();
+            if list.is_empty() && r["mirror"].is_null() {
+                ui::note(&format!(
+                    "{p}/{n} is not shared — `pit channel share {p}/{n} --to NAME`"
+                ));
+            }
+            for m in list {
+                println!(
+                    "{}  {}  {}",
+                    ui::bold(m["name"].as_str().unwrap_or("")),
+                    m["identity"].as_str().unwrap_or(""),
+                    ui::dim(&format!("since {}", m["added"].as_str().unwrap_or("")))
+                );
+            }
+        }
+        ChannelCmd::Unshare { target, member } => {
+            let (p, n) = target_or_link(Some(&target))?;
+            let r = call(
+                "channel.unshare",
+                json!({"project": p, "channel": n, "member": member}),
+            )?;
+            ui::ok(&format!(
+                "{p}/{n} is no longer sent to {}",
+                r["removed"].as_str().unwrap_or("")
+            ));
+            if let Some(e) = r["cleanup_error"].as_str() {
+                ui::warn(&format!(
+                    "the last bundle left for them could not be removed: {e}"
+                ));
+            }
+            ui::warn(&format!(
+                "they keep the values they already received — rotate them: `pit rotate {p}/{n} NAME`"
+            ));
+        }
     }
     Ok(())
 }
@@ -2017,14 +2354,86 @@ fn set(a: SetArgs) -> Result<()> {
     Ok(())
 }
 
+/// The table `pit versions` prints. Version 0 is shown as `current`.
+fn print_versions(r: &Value, connection: bool) {
+    let rows = r["versions"].as_array().cloned().unwrap_or_default();
+    if rows.is_empty() {
+        ui::note(&format!(
+            "{} is empty — it has no current or earlier value",
+            r["name"].as_str().unwrap_or("")
+        ));
+        return;
+    }
+    let num = |v: &Value| match v["version"].as_u64() {
+        Some(0) => "current".to_string(),
+        Some(n) => n.to_string(),
+        None => String::new(),
+    };
+    if connection {
+        println!("  {:<8} {:<14} {:<21} account", "#", "fingerprint", "set");
+        for v in &rows {
+            println!(
+                "  {:<8} {:<14} {:<21} {}",
+                num(v),
+                v["fp"].as_str().unwrap_or("—"),
+                v["set"].as_str().unwrap_or(""),
+                v["account"].as_str().unwrap_or("")
+            );
+            ui::note(v["note"].as_str().unwrap_or(""));
+        }
+    } else {
+        println!(
+            "  {:<8} {:<14} {:<21} {:>6}  stored as",
+            "#", "fingerprint", "set", "length"
+        );
+        for v in &rows {
+            let stored = match v["stored_as"].as_str().unwrap_or("") {
+                "hashed" => "one-way",
+                o => o,
+            };
+            println!(
+                "  {:<8} {:<14} {:<21} {:>6}  {}",
+                num(v),
+                v["fp"].as_str().unwrap_or(""),
+                v["set"].as_str().unwrap_or(""),
+                v["len"].as_u64().unwrap_or(0),
+                stored
+            );
+        }
+    }
+    if rows.len() > 1 {
+        ui::note(&format!(
+            "`pit rollback {}--to N` makes version N current",
+            if connection {
+                format!("--connection {} ", r["name"].as_str().unwrap_or(""))
+            } else {
+                format!(
+                    "{} {} ",
+                    r["scope"].as_str().unwrap_or(""),
+                    r["name"].as_str().unwrap_or("")
+                )
+            }
+        ));
+    }
+}
+
 fn reveal(a: RevealArgs) -> Result<()> {
     let (scope, name) = scope_name(&a.args)?;
-    let r = call("secret.reveal", json!({"scope": scope, "name": name}))?;
+    let mut args = json!({"scope": scope, "name": name});
+    if let Some(v) = a.version {
+        args["version"] = json!(v);
+    }
+    let r = call("secret.reveal", args)?;
     let v = Zeroizing::new(crypto::b64d(r["value_b64"].as_str().unwrap_or(""))?);
     if let Some(out) = a.out {
         paths::write_private(&out, &v)?;
         ui::ok(&format!("written to {} (0600)", out.display()));
         return Ok(());
+    }
+    // ADR-0014: the clipboard helper is not ported to Windows.
+    #[cfg(windows)]
+    if a.copy {
+        return invalid("--copy is not available on Windows yet; use --out PATH");
     }
     if a.copy {
         let mut child = std::process::Command::new("pbcopy")
@@ -2107,7 +2516,10 @@ fn dest(d: DestCmd) -> Result<()> {
                     println!("    --set {key}=…   {help}");
                 }
                 if k.needs_connection {
-                    println!("    connection: `pit connect {}`", k.kind);
+                    println!(
+                        "    connection: `pit connect {}`",
+                        crate::rail::connection_kind(k.kind)
+                    );
                 }
             }
         }
@@ -2156,11 +2568,15 @@ fn connect(a: ConnectArgs) -> Result<()> {
     }
     let kind = a
         .kind
-        .ok_or_else(|| Error::Invalid("which service? vercel, github or fly".into()))?;
+        .ok_or_else(|| Error::Invalid("which service? `pit connect --help` lists them".into()))?;
     let name = a.name.unwrap_or_else(|| kind.clone());
+    let rotate_every = a.rotate_every.as_deref().map(upkeep::period).transpose()?;
     let mut config = BTreeMap::new();
     if let Some(t) = &a.team {
         config.insert("team".to_string(), t.clone());
+    }
+    if let Some(p) = &a.profile {
+        config.insert("profile".to_string(), p.clone());
     }
     if a.use_cli {
         ui::note(&format!(
@@ -2168,7 +2584,7 @@ fn connect(a: ConnectArgs) -> Result<()> {
         ));
         let r = call(
             "conn.add",
-            json!({"name": name, "kind": kind, "mode": "cli", "config": config}),
+            json!({"name": name, "kind": kind, "mode": "cli", "config": config, "rotate_every_secs": rotate_every}),
         )?;
         ui::ok(&format!("{name} → {}", r["account"].as_str().unwrap_or("")));
         return Ok(());
@@ -2191,12 +2607,43 @@ fn connect(a: ConnectArgs) -> Result<()> {
             println!("   For an org:   fly tokens create org <org> --expiry 8760h");
             println!("2. Paste it below. Or run `pit connect fly --use-cli` to use flyctl's own sign-in.");
         }
-        _ => return invalid("connections exist for vercel, github and fly"),
+        "aws" => {
+            println!("1. Create an IAM user (or role) allowed only what The Pit does:");
+            println!("   secretsmanager:PutSecretValue, CreateSecret, ListSecrets; ssm:PutParameter, DescribeParameters");
+            println!("   (and kms:Encrypt on a customer-managed key, if you set kms_key_id).");
+            println!("2. Paste ACCESS_KEY_ID:SECRET_ACCESS_KEY below (add :SESSION_TOKEN for temporary keys).");
+            println!("   Or run `pit connect aws --use-cli [--profile NAME]` to use the aws CLI's credentials.");
+        }
+        "cloudflare" => {
+            println!("1. Open https://dash.cloudflare.com/profile/api-tokens");
+            println!("2. Create a token with Account → Workers Scripts → Edit, for the account that owns the Worker.");
+            println!("3. Paste it below.");
+        }
+        "netlify" => {
+            println!("1. Open https://app.netlify.com/user/applications#personal-access-tokens");
+            println!("2. Create a personal access token with an expiry, and paste it below.");
+        }
+        "railway" => {
+            println!("1. Open https://railway.com/account/tokens");
+            println!("2. Create an account token (scoped to the workspace that owns the project), and paste it below.");
+        }
+        "render" => {
+            println!("1. Open https://dashboard.render.com/u/settings#api-keys");
+            println!("2. Create an API key and paste it below.");
+        }
+        "supabase" => {
+            println!("1. Open https://supabase.com/dashboard/account/tokens");
+            println!("2. Create an access token and paste it below.");
+        }
+        "kubernetes" => return invalid(
+            "kubernetes uses kubectl's own configuration — run `pit connect kubernetes --use-cli`",
+        ),
+        _ => return invalid("unknown service — `pit connect --help` lists them"),
     }
     let token = prompt_hidden("Token: ")?;
     let r = call(
         "conn.add",
-        json!({"name": name, "kind": kind, "mode": "token", "token": token.as_str(), "config": config}),
+        json!({"name": name, "kind": kind, "mode": "token", "token": token.as_str(), "config": config, "rotate_every_secs": rotate_every}),
     )?;
     ui::ok(&format!(
         "{name} → {} (sealed)",
@@ -2207,7 +2654,7 @@ fn connect(a: ConnectArgs) -> Result<()> {
 
 fn push(a: PushArgs) -> Result<i32> {
     let (p, c) = target_or_link(a.target.as_deref())?;
-    let args = json!({"project": p, "channel": c, "destinations": a.destinations, "dry_run": a.dry_run, "force": a.force});
+    let mut args = json!({"project": p, "channel": c, "destinations": a.destinations, "dry_run": a.dry_run, "force": a.force, "trust": a.trust});
     if !a.dry_run && !a.yes && tty() {
         let preview = call(
             "push",
@@ -2217,6 +2664,8 @@ fn push(a: PushArgs) -> Result<i32> {
         if !confirm(&format!("Push {p}/{c}?"))? {
             return Ok(1);
         }
+        // The identities shown above were just confirmed.
+        args["trust"] = json!(true);
     }
     let r = call("push", args)?;
     print_push(&r, a.dry_run);
@@ -2243,6 +2692,12 @@ fn print_push(r: &Value, dry: bool) {
                 ui::note(&head)
             } else {
                 ui::ok(&head)
+            }
+            if v["new_identity"] == json!(true) {
+                ui::warn(&format!(
+                    "first push to deploy identity {} — check it matches what `pit deploy-key show` prints on the server",
+                    v["identity"].as_str().unwrap_or("")
+                ));
             }
             if dry {
                 let names: Vec<&str> = v["sent"]
@@ -2287,37 +2742,62 @@ fn diff(target: Option<&str>) -> Result<()> {
     let r = call("remote", json!({"project": p, "channel": c}))?;
     for d in r["destinations"].as_array().cloned().unwrap_or_default() {
         println!(
-            "{} → {}",
+            "{} → {}  {}",
             ui::bold(d["destination"].as_str().unwrap_or("")),
-            d["address"].as_str().unwrap_or("")
+            d["address"].as_str().unwrap_or(""),
+            ui::dim(
+                &d["check"]
+                    .as_str()
+                    .map(|c| format!("({c})"))
+                    .unwrap_or_default()
+            )
         );
         if let Some(e) = d["error"].as_str() {
             ui::warn(e);
             continue;
         }
-        if let Some(n) = d["note"].as_str() {
-            println!("    {}", ui::dim(n));
-            continue;
+        let names = |k: &str| d[k].as_array().cloned().unwrap_or_default();
+        match d["note"].as_str() {
+            Some(n) => println!("    {}", ui::dim(n)),
+            None => println!("    in both: {}", d["in_both"]),
         }
-        println!("    in both: {}", d["in_both"]);
-        for n in d["missing_there"].as_array().cloned().unwrap_or_default() {
+        for n in names("missing_there") {
             println!("    not pushed yet: {}", n.as_str().unwrap_or(""));
         }
-        for n in d["only_there"].as_array().cloned().unwrap_or_default() {
+        for n in names("only_there") {
             println!("    only there:     {}", n.as_str().unwrap_or(""));
+        }
+        // ADR-0006: what changed since the last push, and values that differ at the destination.
+        for n in names("changed_since_push") {
+            println!("    changed since last push: {}", n.as_str().unwrap_or(""));
+        }
+        for n in names("differs_there") {
+            println!("    differs there:  {}", n.as_str().unwrap_or(""));
+        }
+        match d["last_push"].as_str() {
+            Some(t) => println!("    {}", ui::dim(&format!("last push {t}"))),
+            None => println!("    {}", ui::dim("no push recorded yet")),
         }
     }
     Ok(())
 }
 
 fn run_with_env(a: RunArgs) -> Result<i32> {
+    if let Some(file) = &a.bundle {
+        return run_bundle(file, a.key.as_deref(), a.print_names, &a.command);
+    }
     let (p, c) = target_or_link(a.target.as_deref())?;
     let r = call(
         "run.env",
         json!({"project": p, "channel": c, "select": a.only, "destination": a.dest}),
     )?;
-    let (prog, rest) = a
-        .command
+    exec_with(&r, &p, &c, &a.command)
+}
+
+/// Run `command` with the values in `r` (`env` and `files`, as `run.env`
+/// returns them), and clean up the files after it exits.
+fn exec_with(r: &Value, p: &str, c: &str, command: &[String]) -> Result<i32> {
+    let (prog, rest) = command
         .split_first()
         .ok_or_else(|| Error::Invalid("nothing to run".into()))?;
     let mut cmd = std::process::Command::new(prog);
@@ -2364,13 +2844,30 @@ fn run_with_env(a: RunArgs) -> Result<i32> {
         cmd.env("PIT_FILES_DIR", &dir);
         Some(dir)
     };
-    cmd.env("PIT_PROJECT", &p).env("PIT_CHANNEL", &c);
+    // The deploy key is for `pit` alone (ADR-0009); the program never sees it.
+    cmd.env_remove(crate::deploy::KEY_ENV);
+    cmd.env("PIT_PROJECT", p).env("PIT_CHANNEL", c);
     // Ctrl-C and hang-ups go to the program; `pit` stays alive to clean up after
     // it. A handler (not SIG_IGN) is used so the program still gets the default.
-    extern "C" fn wait_for_child(_: libc::c_int) {}
-    for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
+    #[cfg(unix)]
+    {
+        extern "C" fn wait_for_child(_: libc::c_int) {}
+        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
+            unsafe {
+                libc::signal(sig, wait_for_child as *const () as libc::sighandler_t);
+            }
+        }
+    }
+    // ADR-0014: Windows sends Ctrl-C and Ctrl-Break to every process on the console. `pit`
+    // answers them itself (handlers are not inherited, so the program keeps the default).
+    #[cfg(windows)]
+    {
+        unsafe extern "system" fn wait_for_child(event: u32) -> windows_sys::core::BOOL {
+            use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT};
+            (event == CTRL_C_EVENT || event == CTRL_BREAK_EVENT) as windows_sys::core::BOOL
+        }
         unsafe {
-            libc::signal(sig, wait_for_child as *const () as libc::sighandler_t);
+            windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(wait_for_child), 1);
         }
     }
     let status = cmd
@@ -2921,6 +3418,63 @@ fn unseal_file(file: &Path, out: Option<PathBuf>) -> Result<()> {
     }
     paths::write_private(&out, &data)?;
     ui::ok(&format!("unsealed → {} (0600)", out.display()));
+    Ok(())
+}
+
+/// `pit rekey` (ADR-0011). Asks the password every time, and the recovery
+/// code so it can keep working; the agent re-checks both.
+fn rekey() -> Result<()> {
+    if !tty() {
+        return invalid("`pit rekey` asks for your password — run it in a terminal");
+    }
+    ui::title("Re-encrypt the vault under a new key");
+    println!("Every sealed value, the library, its earlier generations and the audit log are");
+    println!(
+        "encrypted again under a new vault key. Your password and second factor stay the same."
+    );
+    println!("Enter your recovery code to keep it working; leave it empty to get a new one.\n");
+    let pw = prompt_hidden("Password: ")?;
+    let code = prompt_hidden("Recovery code (Enter for a new one): ")?;
+    let mut args = json!({});
+    if !code.trim().is_empty() {
+        args["recovery_code"] = json!(code.trim());
+    }
+    let mut unlocked = false;
+    let mut asked_code = false;
+    let r = loop {
+        ui::note("re-encrypting — this takes a few seconds");
+        match protocol::call(
+            "cli",
+            "rekey",
+            args.clone(),
+            Some(Auth::with_password(pw.to_string())),
+        ) {
+            Err(Error::Locked) if !unlocked => {
+                unlocked = true;
+                ui::note("the pit is locked");
+                unlock(&UnlockArgs {
+                    password: false,
+                    dur: None,
+                })?;
+            }
+            Err(Error::ApprovalRequired { methods, .. })
+                if !asked_code && methods.iter().any(|m| m == "totp") =>
+            {
+                asked_code = true;
+                args["code"] = json!(prompt_line("Authenticator code: ")?);
+            }
+            other => break other?,
+        }
+    };
+    for step in r["steps"].as_array().cloned().unwrap_or_default() {
+        ui::ok(step.as_str().unwrap_or(""));
+    }
+    for n in r["notes"].as_array().cloned().unwrap_or_default() {
+        ui::note(n.as_str().unwrap_or(""));
+    }
+    if r.get("recovery_code").is_some() {
+        show_recovery(&r)?;
+    }
     Ok(())
 }
 
@@ -3544,6 +4098,160 @@ fn import_secret_pit(dir: &Path, map: Option<&Path>, dry: bool) -> Result<()> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// following another machine's vault (ADR-0008)
+
+fn following_line(f: &Value) -> String {
+    format!(
+        "following {}, updated {} (generation {}){}",
+        f["target"].as_str().unwrap_or(""),
+        crate::model::fmt_time(f["updated"].as_i64().unwrap_or(0)),
+        f["generation"],
+        f["error"]
+            .as_str()
+            .map(|e| format!(" — last check failed: {e}"))
+            .unwrap_or_default()
+    )
+}
+
+fn follow(a: FollowArgs) -> Result<i32> {
+    if a.off {
+        let r = call("follow.off", json!({}))?;
+        ui::ok(&format!(
+            "stopped following {} — this vault is independent now; changes made here stay here",
+            r["target"].as_str().unwrap_or("")
+        ));
+        return Ok(0);
+    }
+    if a.now {
+        return follow_now(a.quiet);
+    }
+    let Some(spec) = a.target else {
+        match crate::follow::load() {
+            Some(f) => println!(
+                "{}",
+                following_line(
+                    &json!({"target": f.label, "updated": f.updated, "generation": f.generation, "error": f.error})
+                )
+            ),
+            None => {
+                ui::note("this vault follows nothing — `pit follow TARGET` on a second machine")
+            }
+        }
+        return Ok(0);
+    };
+    if let Some(f) = crate::follow::load() {
+        return Err(Error::Exists(format!(
+            "this vault already follows {} — `pit follow --off` first",
+            f.label
+        )));
+    }
+    let target = backup_targets(Some(&spec))?.remove(0);
+    let names = backup::list(&target)?;
+    let here = crate::vault::Header::load().ok();
+    let name = match &here {
+        Some(h) => crate::follow::newest(&names, &h.vault_id).map(|(n, _)| n),
+        None => crate::follow::newest_any(&names),
+    }
+    .ok_or_else(|| {
+        Error::NotFound(format!(
+            "a backup of {} at {spec}",
+            if here.is_some() {
+                "this vault"
+            } else {
+                "a vault"
+            }
+        ))
+    })?;
+    let data = backup::fetch(&target, &name)?;
+    let snap = backup::inspect_snapshot(&data)?;
+    if let Some(h) = &here {
+        if h.vault_id != snap.vault_id {
+            return invalid("this computer already has a different vault — follow from a fresh PIT_HOME, or `pit emergency destroy` this one first");
+        }
+        if !tty() {
+            return invalid(
+                "following replaces the vault here, so it needs a person at a terminal",
+            );
+        }
+        if !confirm("Replace the vault here with the newest backup and follow it? (the current one is saved first)")? {
+            return Ok(1);
+        }
+    }
+    if protocol::agent_running() {
+        let _ = protocol::call("cli", "shutdown", json!({}), None);
+    }
+    if let Some(p) = backup::restore_snapshot(&data)? {
+        ui::note(&format!("the previous vault was saved to {}", p.display()));
+    }
+    let generation = crate::vault::generation_of(&snap.file("vault/library.sealed")?);
+    crate::follow::save(&crate::follow::State {
+        label: spec.clone(),
+        target,
+        vault_id: snap.vault_id.clone(),
+        generation,
+        snapshot: name,
+        updated: crate::model::now(),
+        checked: crate::model::now(),
+        error: None,
+        interval_secs: crate::follow::DEFAULT_INTERVAL_SECS,
+    })?;
+    ui::ok(&format!(
+        "following {spec} — generation {generation}, taken {}; this vault is read-only",
+        crate::model::fmt_time(snap.created)
+    ));
+    ui::note("unlock it with the password (or recovery code) current on the main machine. It checks for changes every 15 min and at unlock; `pit follow --now` checks now");
+    Ok(0)
+}
+
+/// Read the followed target and hand the agent a newer snapshot, if any. Run by
+/// the agent on its schedule (with --quiet) and by `pit follow --now`.
+fn follow_now(quiet: bool) -> Result<i32> {
+    let f = crate::follow::load().ok_or_else(|| {
+        Error::NotFound("this vault is not following anything — `pit follow TARGET`".into())
+    })?;
+    let found = backup::list(&f.target).and_then(|names| {
+        match crate::follow::newest(&names, &f.vault_id) {
+            Some((n, g)) if g > f.generation => backup::fetch(&f.target, &n).map(|d| Some((n, d))),
+            Some((_, g)) if g < f.generation => Err(Error::Refused(format!(
+                "its newest backup holds generation {g}, older than generation {} applied here. If the main machine restored a backup, `pit follow --off` and `pit follow {}` start over from it",
+                f.generation, f.label
+            ))),
+            _ => Ok(None),
+        }
+    });
+    let args = match &found {
+        Ok(Some((name, data))) => json!({"snapshot_b64": crypto::b64e(data), "name": name}),
+        Ok(None) => json!({}),
+        Err(e) => json!({"error": e.to_string()}),
+    };
+    let r = protocol::call("cli", "follow.apply", args, None)?;
+    if let Err(e) = found {
+        return Err(match e {
+            Error::Refused(m) => Error::Refused(format!("{}: {m}", f.label)),
+            e => Error::Invalid(format!("could not read {}: {e}", f.label)),
+        });
+    }
+    if quiet {
+        return Ok(0);
+    }
+    if r["applied"] == json!(true) {
+        ui::ok(&format!(
+            "updated to generation {} from {}",
+            r["generation"], f.label
+        ));
+        if r["unlocked"] != json!(true) {
+            ui::note("unlock with the password current on the main machine");
+        }
+    } else {
+        ui::ok(&format!(
+            "up to date with {} (generation {})",
+            f.label, r["generation"]
+        ));
+    }
+    Ok(0)
+}
+
 fn doctor() -> Result<i32> {
     let mut bad = 0;
     let mut check = |ok: bool, good: &str, badmsg: &str| {
@@ -3555,11 +4263,17 @@ fn doctor() -> Result<i32> {
         }
     };
     let home = paths::home();
-    use std::os::unix::fs::MetadataExt;
-    let md = std::fs::metadata(&home).ok();
     check(
-        md.as_ref().map(|m| m.mode() & 0o077 == 0).unwrap_or(false),
-        &format!("{} is private (0700)", home.display()),
+        paths::home_is_private(),
+        &format!(
+            "{} is private ({})",
+            home.display(),
+            if cfg!(windows) {
+                "owner-only access"
+            } else {
+                "0700"
+            }
+        ),
         &format!("{} is missing or readable by others", home.display()),
     );
     check(
@@ -3598,8 +4312,22 @@ fn doctor() -> Result<i32> {
                 "no second factor — `pit mfa totp` or `pit mfa touchid on`",
             );
             check(st["mfa"]["totp"] == json!(true), "authenticator enrolled (works where Touch ID cannot)", "no authenticator — `pit mfa totp` gives a second factor that works without Touch ID");
+            // ADR-0004: overdue rotation or expiry counts as a problem; due soon is a note.
+            let overdue = st["due"]["overdue"].as_u64().unwrap_or(0) > 0;
+            match upkeep::due_text(&st["due"]) {
+                Some(t) if overdue => check(false, "", &t),
+                Some(t) => ui::note(&t),
+                None => check(true, "nothing is overdue for rotation or expiry", ""),
+            }
         }
     }
+    // ADR-0007: say where rollback detection, S3 keys and the throttle copy live.
+    let keyring = crate::keychain::backend();
+    check(
+        keyring.is_some(),
+        &format!("keyring: {}", keyring.unwrap_or_default()),
+        "keyring: none (no Secret Service found) — rollback detection, S3 backup keys and the wrong-guess copy need GNOME Keyring, KWallet or KeePassXC in this login session",
+    );
     let cfg = backup::Config::load().unwrap_or_default();
     check(
         !cfg.targets.is_empty(),
@@ -3913,6 +4641,163 @@ fn receive(a: ReceiveArgs) -> Result<()> {
         r["secret"]["fp"].as_str().unwrap_or("")
     ));
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// deploy keys and team channels (ADR-0009, ADR-0010)
+
+fn deploy_key(d: DeployKeyCmd) -> Result<()> {
+    match d {
+        DeployKeyCmd::New { out, force } => {
+            let (code, id) = crate::deploy::new_key();
+            if out.as_deref() == Some(Path::new("-")) {
+                println!("{}", code.as_str());
+                ui::note(&format!("identity: {id}"));
+                ui::note(&format!(
+                    "store the line above as a CI secret named {} — it is the private key; nothing else needs it",
+                    crate::deploy::KEY_ENV
+                ));
+                return Ok(());
+            }
+            let path = out.unwrap_or_else(crate::deploy::default_key_path);
+            crate::deploy::write_key(&path, &code, force)?;
+            println!("{id}");
+            ui::ok(&format!("private key written to {} (0600)", path.display()));
+            ui::note(&format!(
+                "on your Mac: pit dest add PROJECT/CHANNEL NAME --kind deploy --set id={id} --set path=FILE"
+            ));
+        }
+        DeployKeyCmd::Show { key } => {
+            let (k, from) = crate::deploy::load_key(key.as_deref())?;
+            println!("{}", crate::deploy::public_id(&k)?);
+            ui::note(&format!("from {from}"));
+        }
+    }
+    Ok(())
+}
+
+fn run_bundle(
+    file: &Path,
+    key: Option<&Path>,
+    print_names: bool,
+    command: &[String],
+) -> Result<i32> {
+    let (k, _) = crate::deploy::load_key(key)?;
+    let data = std::fs::read(file)
+        .map_err(|e| Error::Invalid(format!("cannot read {}: {e}", file.display())))?;
+    let got = crate::deploy::open(&k, &data)?;
+    let h = &got.header;
+    if print_names {
+        println!(
+            "{}/{}  {}",
+            h.project,
+            h.channel,
+            ui::dim(&format!(
+                "from {} ({}), bundle {}, made {}",
+                got.from_name,
+                h.from,
+                h.seq,
+                crate::model::fmt_time(h.created)
+            ))
+        );
+        for it in &got.items {
+            match &it.filename {
+                Some(f) => println!("  {}  {}", it.name, ui::dim(&format!("file {f}"))),
+                None => println!("  {}", it.name),
+            }
+        }
+        return Ok(0);
+    }
+    crate::deploy::check_newer(h)?;
+    let mut env = serde_json::Map::new();
+    let mut files = vec![];
+    for it in &got.items {
+        match &it.filename {
+            Some(f) => {
+                files.push(json!({"name": it.name, "filename": f, "b64": crypto::b64e(&it.value)}))
+            }
+            None => {
+                env.insert(
+                    it.name.clone(),
+                    Value::String(String::from_utf8_lossy(&it.value).into_owned()),
+                );
+            }
+        }
+    }
+    let r = json!({"env": env, "files": files});
+    exec_with(&r, &h.project, &h.channel, command)
+}
+
+fn team_pull(accept: bool, trust: &[String]) -> Result<()> {
+    let r = call("team.pull", json!({"accept_new": accept, "trust": trust}))?;
+    print_team_pull(&r, false);
+    Ok(())
+}
+
+fn print_team_pull(r: &Value, quiet: bool) {
+    let list = |k: &str| r[k].as_array().cloned().unwrap_or_default();
+    let line = |e: &Value| {
+        format!(
+            "{} from {} ",
+            e["channel"].as_str().unwrap_or(""),
+            e["from_name"].as_str().unwrap_or("")
+        )
+    };
+    for e in list("added") {
+        ui::ok(&format!("{}(new, read-only)", line(&e)));
+    }
+    for e in list("updated") {
+        ui::ok(&format!("{}updated", line(&e)));
+    }
+    for e in list("new") {
+        ui::note(&format!(
+            "{}is shared with you — `pit team pull --accept` to bring it in",
+            line(&e)
+        ));
+    }
+    for e in list("unconfirmed") {
+        ui::warn(&format!(
+            "{}— {} is not a contact yet. Compare it with what they see in `pit identity`, then `pit team pull --accept --trust {}`",
+            line(&e),
+            e["from"].as_str().unwrap_or(""),
+            e["from"].as_str().unwrap_or("")
+        ));
+    }
+    for e in list("older") {
+        ui::warn(&format!(
+            "{}ignored: bundle {} is older than the one you have",
+            line(&e),
+            e["seq"]
+        ));
+    }
+    for e in list("conflict") {
+        ui::warn(&format!(
+            "{}not applied: you already have a channel there that is not their mirror",
+            line(&e)
+        ));
+    }
+    for e in list("errors") {
+        ui::warn(&format!(
+            "{}{}",
+            e["channel"].as_str().or(e["file"].as_str()).unwrap_or(""),
+            e["error"]
+                .as_str()
+                .map(|m| format!(": {m}"))
+                .unwrap_or_default()
+        ));
+    }
+    let unchanged = list("unchanged").len();
+    let nothing_else = r
+        .as_object()
+        .map(|o| o.keys().all(|k| k == "unchanged"))
+        .unwrap_or(true);
+    if !quiet && nothing_else {
+        if unchanged > 0 {
+            ui::ok(&format!("{unchanged} team channel(s) already up to date"));
+        } else {
+            ui::note("nothing shared with you in the team target");
+        }
+    }
 }
 
 #[cfg(test)]

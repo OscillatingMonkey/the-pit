@@ -1,6 +1,6 @@
 [package]
 name = "the-pit"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 description = "The Pit: a local, encrypted secrets vault for developers, with an integration rail that pushes secrets where they need to go."
 license = "AGPL-3.0-only"
@@ -10,6 +10,11 @@ default-run = "pit"
 [[bin]]
 name = "pit"
 path = "src/main.rs"
+
+[features]
+# Test builds only (ADR-0013): keychain items live as files in PIT_HOME instead of the login
+# Keychain, so the end-to-end suite never prompts. Release builds must not enable it.
+e2e = []
 
 [dependencies]
 regex = "1"
@@ -56,6 +61,24 @@ objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSString", "NSError"] }
 objc2-local-authentication = { version = "0.3", features = ["LAContext", "LAError", "block2"] }
 block2 = "0.6"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "6", default-features = false, features = ["default-rt"] }
+
+# Windows port (ADR-0014): named pipe, owner-only DACLs, Credential Manager, process info.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Credentials",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 tempfile = "3"

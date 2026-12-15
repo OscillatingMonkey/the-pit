@@ -1,35 +1,25 @@
 #!/usr/bin/env bash
-# Publish a release: scripts/release v1.2.3
+# Start a release: scripts/release v1.2.3
 #
-# Tags HEAD, pushes the tag, creates the GitHub release from CHANGELOG.md, then points the
-# Homebrew formula in the tap (github.com/OscillatingMonkey/homebrew-the-pit) at it.
-# Set TAP_DIR to an existing clone of the tap; otherwise one is cloned into a temp folder.
+# Checks that Cargo.toml and CHANGELOG.md are at the version and that HEAD is main as pushed,
+# then creates the annotated tag and pushes it. That is all: the Release workflow
+# (.github/workflows/release.yml, ADR-0012) tests, builds, publishes and updates the Homebrew tap.
+# Without this script: git tag -a vX.Y.Z -m "The Pit X.Y.Z" && git push origin vX.Y.Z
 set -euo pipefail
 cd "$(dirname "$0")/.."
 tag="${1:?usage: scripts/release vX.Y.Z}"
 version="${tag#v}"
+fail() { echo "$1" >&2; exit 1; }
 
-grep -q "^version = \"$version\"" Cargo.toml || { echo "Cargo.toml is not at $version" >&2; exit 1; }
-grep -q "^## $version " CHANGELOG.md || { echo "CHANGELOG.md has no $version section" >&2; exit 1; }
-[ -z "$(git status --porcelain)" ] || { echo "commit your changes first" >&2; exit 1; }
+[[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "the tag must look like v1.2.3"
+grep -q "^version = \"$version\"" Cargo.toml || fail "Cargo.toml is not at $version"
+grep -q "^## $version " CHANGELOG.md || fail "CHANGELOG.md has no '## $version — date' section"
+[ -z "$(git status --porcelain)" ] || fail "commit your changes first"
+git fetch -q origin main
+[ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] \
+  || fail "HEAD is not origin/main: release from main, as pushed"
 
 git tag -a "$tag" -m "The Pit $version"
 git push origin "$tag"
-
-notes=$(awk -v v="$version" '$0 ~ "^## "v" " {on=1; next} /^## / {on=0} on' CHANGELOG.md)
-gh release create "$tag" --title "The Pit $version" --notes "$notes"
-
-url="https://github.com/OscillatingMonkey/the-pit/archive/refs/tags/${tag}.tar.gz"
-sha=$(curl -fsSL "$url" | shasum -a 256 | cut -d' ' -f1)
-
-tap="${TAP_DIR:-}"
-if [ -z "$tap" ]; then
-  tap=$(mktemp -d)/homebrew-the-pit
-  git clone -q https://github.com/OscillatingMonkey/homebrew-the-pit.git "$tap"
-fi
-f="$tap/Formula/the-pit.rb"
-sed -i.bak -e "s|^  url \".*\"|  url \"$url\"|" -e "s|^  sha256 \".*\"|  sha256 \"$sha\"|" "$f"
-rm -f "$f.bak"
-git -C "$tap" commit -q -am "the-pit $version"
-git -C "$tap" push -q
-echo "Released $tag; tap formula points at $url ($sha)"
+echo "Pushed $tag. The Release workflow takes it from here:"
+echo "  gh run watch \$(gh run list --workflow release.yml --limit 1 --json databaseId -q '.[0].databaseId')"

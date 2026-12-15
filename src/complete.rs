@@ -44,9 +44,14 @@ const EVENTS: &[(&str, &str)] = &[
     ("secret.declare", "a secret declared"),
     ("secret.import", "values imported"),
     ("secret.rm", "a secret deleted"),
+    ("secret.rollback", "a secret's earlier value made current"),
+    ("conn.rollback", "a connection's earlier token made current"),
     ("share.send", "a secret shared with someone"),
     ("share.accept", "a shared secret saved"),
     ("share.request", "a receive window opened"),
+    ("channel.share", "a channel shared with teammates"),
+    ("channel.unshare", "a teammate removed from a channel"),
+    ("team.pull", "a team channel brought in"),
     ("channel.add", "a channel added"),
     ("channel.rm", "a channel deleted"),
     ("project.add", "a project added"),
@@ -424,11 +429,19 @@ impl Engine {
                 2 if top == "mv" => self.scopes(),
                 _ => vec![],
             },
+            "to" if top == "rollback" => vec![],
+            "to" | "member" if top == "channel" => {
+                self.listing("contact.list", "contacts", "name", "identity")
+            }
             "into" | "to" if top != "share" && top != "backup" => self.scopes(),
             "to" if top == "share" => vec![cand(FILES, "")],
             "to" | "from" if top == "backup" => self.backup_targets(),
             "name" if top == "project" && sub != "add" => self.projects(),
             "name" if top == "disconnect" => self.connections(),
+            "name" if top == "ls" || top == "list" => typed
+                .first()
+                .map(|t| self.secrets_in(t))
+                .unwrap_or_default(),
             "name" if top == "dest" && sub != "add" => {
                 scope.map(|s| self.destinations_in(&s)).unwrap_or_default()
             }
@@ -907,6 +920,16 @@ mod tests {
         );
         assert!(!complete(&e, "reveal myapp/production ").contains(&"DEV_ONLY".to_string()));
         assert_eq!(complete(&e, "push myapp/production "), vec!["web"]);
+    }
+
+    #[test]
+    fn versions_and_rollback_complete_secrets_and_connections() {
+        let e = engine();
+        assert!(complete(&e, "versions myapp/production ").contains(&"STRIPE_KEY".to_string()));
+        assert_eq!(complete(&e, "versions --connection "), vec!["vercel-main"]);
+        assert_eq!(complete(&e, "rollback --connection "), vec!["vercel-main"]);
+        assert!(complete(&e, "rollback myapp/production STRIPE_KEY --to ").is_empty());
+        assert!(complete(&e, "reveal x --").contains(&"--version".to_string()));
     }
 
     #[test]

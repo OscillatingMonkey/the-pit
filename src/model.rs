@@ -34,6 +34,16 @@ pub struct Library {
     /// The newest audit entry when the library was last saved.
     #[serde(default)]
     pub log_seq: u64,
+    /// The number of the last channel bundle sent (ADR-0009). Only grows.
+    #[serde(default)]
+    pub bundle_seq: u64,
+    /// Deploy identities (`PIT-ID-…`) the owner confirmed on a first push, and when.
+    #[serde(default)]
+    pub deploy_ids: BTreeMap<String, i64>,
+    /// ADR-0011: the fingerprint key, kept here once the vault has been
+    /// rekeyed so fingerprints stay the same. Absent: derived from the vault key.
+    #[serde(default, with = "opt_b64")]
+    pub fingerprint_key: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -76,6 +86,17 @@ pub struct Settings {
     /// from the same terminal go ahead without asking for this long. 0 = ask every time.
     #[serde(default = "approval_window")]
     pub approval_window_secs: u64,
+    /// Where team channel bundles are dropped and picked up (ADR-0010): a
+    /// backup target's name, or `dir:PATH`, `ssh:USER@HOST:PATH`, `rclone:REMOTE:PATH`.
+    #[serde(default)]
+    pub team_target: String,
+    /// A machine following this vault (`pit follow`) checks for a newer snapshot this often.
+    #[serde(default = "follow_interval")]
+    pub follow_interval_secs: u64,
+}
+
+fn follow_interval() -> u64 {
+    crate::follow::DEFAULT_INTERVAL_SECS
 }
 
 fn approval_window() -> u64 {
@@ -93,6 +114,8 @@ impl Default for Settings {
             clipboard_secs: 30,
             run_needs_approval: true,
             approval_window_secs: approval_window(),
+            team_target: String::new(),
+            follow_interval_secs: follow_interval(),
         }
     }
 }
@@ -147,6 +170,21 @@ pub struct Channel {
     pub secrets: BTreeMap<String, Secret>,
     #[serde(default)]
     pub destinations: BTreeMap<String, Destination>,
+    /// People whose vaults receive this channel on every push, by identity (ADR-0010).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub members: BTreeMap<String, Contact>,
+    /// Set when this channel is a read-only copy of someone else's team channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror: Option<Mirror>,
+}
+
+/// Where a mirrored team channel comes from, and the newest bundle applied.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Mirror {
+    pub from: String,
+    pub from_name: String,
+    pub seq: u64,
+    pub received: i64,
 }
 
 fn yes() -> bool {
@@ -212,6 +250,22 @@ pub struct Secret {
     pub history: Vec<Stored>,
     pub created: i64,
     pub updated: i64,
+    /// ADR-0004: how often the value should be replaced; due counts from the current value's `set_at`.
+    #[serde(default)]
+    pub rotate_every_secs: Option<u64>,
+    /// ADR-0004: the program `pit rotate` runs for a new value (split like the `command` rail; stdout is the value).
+    #[serde(default)]
+    pub rotate_command: Option<String>,
+    /// ADR-0005: who to ask about it, what uses it, where it is managed, and when the issuer ends it.
+    #[serde(default)]
+    pub owner: String,
+    #[serde(default)]
+    pub used_by: Vec<String>,
+    #[serde(default)]
+    pub url: String,
+    /// Start of the expiry day (UTC), as a Unix time.
+    #[serde(default)]
+    pub expires: Option<i64>,
 }
 
 impl Secret {
@@ -256,7 +310,7 @@ pub enum StoredData {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Destination {
     pub name: String,
-    /// fly | vercel | github | dotenv | files | command
+    /// fly | vercel | github | dotenv | files | command | deploy
     pub kind: String,
     #[serde(default)]
     pub description: String,
@@ -269,6 +323,11 @@ pub struct Destination {
     /// The connection whose delegated access is used. Defaults to the one named after the kind.
     #[serde(default)]
     pub connection: Option<String>,
+    /// ADR-0006: the fingerprint each secret had when the last successful push sent it, by delivered name.
+    #[serde(default)]
+    pub pushed: BTreeMap<String, String>,
+    #[serde(default)]
+    pub pushed_at: i64,
 }
 
 /// Delegated access to a service: the token The Pit uses to push there.
@@ -290,6 +349,20 @@ pub struct Connection {
     pub created: i64,
     #[serde(default)]
     pub verified_at: i64,
+    /// ADR-0004: how often the token should be replaced; due counts from when it was set.
+    #[serde(default)]
+    pub rotate_every_secs: Option<u64>,
+    /// Earlier tokens, newest first, at most five (ADR-0002).
+    #[serde(default)]
+    pub token_history: Vec<KeptToken>,
+}
+
+/// An earlier token of a connection, and the account it verified as.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct KeptToken {
+    pub token: Stored,
+    #[serde(default)]
+    pub account: String,
 }
 
 pub fn valid_name(kind: &str, s: &str) -> Result<()> {
@@ -456,6 +529,14 @@ impl Library {
     }
 
     pub fn secrets_mut(&mut self, scope: &Scope) -> Result<&mut BTreeMap<String, Secret>> {
+        if let Scope::Channel(p, c) = scope {
+            if let Some(m) = &self.channel(p, c)?.mirror {
+                return Err(crate::error::Error::Refused(format!(
+                    "{p}/{c} is a team channel owned by {} ({}); it is read-only here — ask them to change it",
+                    m.from_name, m.from
+                )));
+            }
+        }
         Ok(match scope {
             Scope::Global => &mut self.globals,
             Scope::Project(p) => &mut self.project_mut(p)?.secrets,

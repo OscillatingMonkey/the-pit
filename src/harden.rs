@@ -2,6 +2,14 @@
 
 /// Every process: private file creation, and no core dumps (a core dump of the
 /// agent would contain unlocked keys).
+/// Windows (ADR-0014): files are private through the access lists `paths` gives each
+/// folder and file, and Windows writes no crash dumps unless someone configured it to.
+#[cfg(windows)]
+pub fn process() {}
+
+/// Every process: private file creation, and no core dumps (a core dump of the
+/// agent would contain unlocked keys).
+#[cfg(unix)]
 pub fn process() {
     unsafe {
         libc::umask(0o077);
@@ -51,7 +59,7 @@ pub fn peer(fd: std::os::fd::RawFd) -> Option<(u32, i32)> {
 }
 
 /// Peer credentials of a connected Unix socket: (uid, pid).
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 pub fn peer(fd: std::os::fd::RawFd) -> Option<(u32, i32)> {
     let mut uid: libc::uid_t = 0;
     let mut gid: libc::gid_t = 0;
@@ -86,6 +94,10 @@ pub fn peer(fd: std::os::fd::RawFd) -> Option<(u32, i32)> {
 
 /// Executable path of a process, for the audit log.
 pub fn process_path(pid: i32) -> String {
+    #[cfg(windows)]
+    if let Some(p) = u32::try_from(pid).ok().and_then(crate::win::process_path) {
+        return p;
+    }
     #[cfg(target_os = "macos")]
     {
         if pid > 0 {
@@ -117,6 +129,10 @@ pub fn parent_pid(pid: i32) -> i32 {
     if let Some(f) = proc_stat(pid) {
         return f.first().and_then(|v| v.parse().ok()).unwrap_or(-1);
     }
+    #[cfg(windows)]
+    if let Some(p) = u32::try_from(pid).ok().and_then(crate::win::parent_pid) {
+        return p as i32;
+    }
     let _ = pid;
     -1
 }
@@ -131,6 +147,10 @@ pub fn start_time(pid: i32) -> Option<u64> {
     #[cfg(target_os = "linux")]
     if let Some(f) = proc_stat(pid) {
         return f.get(18).and_then(|v| v.parse().ok());
+    }
+    #[cfg(windows)]
+    if let Ok(p) = u32::try_from(pid) {
+        return crate::win::start_time(p);
     }
     let _ = pid;
     None

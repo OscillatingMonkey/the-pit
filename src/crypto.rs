@@ -181,6 +181,13 @@ pub fn fingerprint(key: &Key, value: &[u8]) -> String {
     hex::encode(&mac.finalize().into_bytes()[..6])
 }
 
+/// Plain HMAC-SHA256, for protocols that specify it (AWS Signature Version 4).
+pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("hmac accepts any key length");
+    mac.update(data);
+    mac.finalize().into_bytes().into()
+}
+
 pub fn sha256_hex(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
 }

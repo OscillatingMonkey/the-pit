@@ -6,7 +6,9 @@ all-features = true
 [advisories]
 # Every RustSec advisory (vulnerable, unmaintained, unsound, yanked) fails the check
 # unless listed here with a reason.
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 (via crypto_box 0.9, latest stable) — only the AVX-512 backend is affected, which 4.x selects only when built with nightly; release and CI builds use stable, and crypto_box uses x-only X25519, which the advisory lists as unaffected. Drop once crypto_box moves to curve25519-dalek >= 5.1." },
+]
 
 [licenses]
 # Permissive licenses only for dependencies, so The Pit can be distributed under the AGPL and,

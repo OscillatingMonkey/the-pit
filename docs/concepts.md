@@ -71,7 +71,7 @@ Every secret has:
 | **protection** | How it is stored. See below. | `sealed` |
 | **tags** | Labels used to pick secrets for destinations. | `backend`, `web` |
 | **fingerprint** | A short keyed hash. Same value → same fingerprint. Reveals nothing. | `3f9a1c0b77e2` |
-| **history** | The previous five values, for `pit rollback`. | |
+| **history** | The previous five values. `pit versions` lists them by number and fingerprint; `pit rollback --to N` makes one current; `pit reveal --version N` shows one (with approval). `pit history` is something else: it restores the whole library. | |
 
 A name may carry a **variant** after `@`: `AUTH_SECRET@web`. It is delivered as `AUTH_SECRET`.
 Use it when two destinations of one channel need different values under the same name.
@@ -111,7 +111,7 @@ A `hashed` secret has nothing left to decrypt, so it can never be pushed. The Pi
 
 A destination is a place one channel's secrets go. It has:
 
-- a **kind** — `fly`, `vercel`, `github`, `dotenv`, `files` or `command` (see [integrations](integrations.md));
+- a **kind** — `fly`, `vercel`, `github`, `dotenv`, `files`, `command` or `deploy` (see [integrations](integrations.md));
 - **settings** — `--set app=myapp-api`. A setting can refer to a **plain** secret in the channel as
   `{NAME}`, so an app name can live in the pit too: `--set app={FLY_APP}`. Settings are addresses —
   they appear in logs — so sealed secrets cannot be used there; credentials go through a connection
@@ -129,6 +129,25 @@ A destination is a place one channel's secrets go. It has:
 
 File secrets are only picked by wildcards for `files` destinations; name them explicitly elsewhere.
 
+#### Rotation, expiry and who owns it
+
+```sh
+pit edit myapp/production STRIPE_KEY --rotate-every 90d     # remind me 90 days after each new value
+pit edit myapp/production STRIPE_KEY --expires 2027-03-01   # the issuer ends it then (or --expires 365d)
+pit edit myapp/production STRIPE_KEY --owner payments --used-by api,worker --url https://dashboard.stripe.com/apikeys
+pit ls myapp/production STRIPE_KEY                          # everything about it, except the value
+pit due                                                     # overdue first, then due within 14 days
+pit rotate myapp/production STRIPE_KEY                      # replace the value, then offer to push it
+```
+
+A secret is due for rotation its period after its current value was set; `pit status`, `pit doctor`,
+`pit needs` and `pit ls` say so when something is overdue or due within 14 days. `pit rotate`
+generates a new value at the old length (base64url), or runs the secret's **rotate command**
+(`pit edit … --rotate-command "~/bin/new-stripe-key --live"`): a program, run without a shell, that prints
+the new value on stdout. Setting a rotate command and rotating always ask for approval, and AI
+clients can do neither. The old value stays in history, so `pit rollback` puts it back. After a
+rotation, `pit diff` shows which destinations still hold the old value.
+
 ## Connections: delegated access
 
 To push to a service, The Pit needs to be allowed in. `pit connect vercel` walks you through creating
@@ -138,6 +157,16 @@ and `fly` you can instead let The Pit borrow the CLI you are already signed in w
 
 A destination uses the connection named after its kind, or `--connection NAME`, or a token kept as a
 channel secret (`--set token_from=VERCEL_TOKEN`).
+
+`pit connections` shows how old each token is. `pit connect vercel --rotate-every 90d` (or later,
+`pit edit --connection vercel --rotate-every 90d`) adds the token to `pit due` when it should be
+replaced; connecting again with a new token keeps the period.
+
+Running `pit connect` again with the same name replaces the token and keeps the old one: a connection
+remembers its previous five tokens and the account each verified as. `pit versions --connection NAME`
+lists them (fingerprints, never tokens); `pit rollback --connection NAME [--to N]` checks an earlier
+token with the service and puts it back in use. `pit disconnect` drops them all — revoke them at the
+service too.
 
 ## Sessions and approvals
 

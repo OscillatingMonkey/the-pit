@@ -1,8 +1,11 @@
 """End-to-end tests for The Pit. Runs against a throwaway PIT_HOME, never ~/.the-pit.
 
     pip install pexpect
-    cargo build && python tests/e2e.py
-    PIT_BIN=target/release/pit python tests/e2e.py
+    cargo build --features e2e && python tests/e2e.py
+    cargo build --release --features e2e && PIT_BIN=target/release/pit python tests/e2e.py
+
+Binaries must be built with the e2e feature (ADR-0013): keychain items then stay in the
+throwaway PIT_HOME and macOS never asks for the login Keychain password.
 """
 import os, sys, json, re, subprocess, shutil, time, hmac, hashlib, struct, base64, stat
 import pexpect
@@ -14,6 +17,14 @@ PIT = os.environ.get("PIT_BIN", os.path.join(os.path.dirname(os.path.abspath(__f
 PW = "correct horse battery staple lantern"
 PW2 = "violet orbit cascade marmalade tundra"
 env = dict(os.environ, PIT_HOME=HOME, NO_COLOR="1")
+
+def require_test_keychain(binary):
+    if not os.path.exists(binary): return
+    v = subprocess.run([binary, "--version"], capture_output=True, text=True).stdout
+    if "(e2e build)" not in v:
+        sys.exit("%s was built without --features e2e; it would use the login Keychain "
+                 "and make macOS ask for your password. Rebuild with --features e2e." % binary)
+require_test_keychain(PIT)
 
 def SOCK(home):
     p = os.path.join(home, "run", "agent.sock")
@@ -375,6 +386,7 @@ init = rpc(1, "initialize", {"protocolVersion": "2025-06-18"})
 check(init["result"]["serverInfo"]["name"] == "the-pit", "MCP initialize")
 tools = [t["name"] for t in rpc(2, "tools/list")["result"]["tools"]]
 check("pit_push" in tools and not any("reveal" in t for t in tools), "MCP exposes no reveal tool")
+check("pit_versions" in tools, "MCP lists versions (fingerprints only)")
 lst = rpc(3, "tools/call", {"name": "pit_list", "arguments": {}})["result"]["content"][0]["text"]
 check("API_KEY" in lst and "rotated-by-tool" not in lst, "MCP list shows names only")
 gen = rpc(4, "tools/call", {"name": "pit_generate", "arguments": {"scope": "demo/development", "name": "API_KEY"}})["result"]
@@ -595,6 +607,137 @@ r = sh(["log", "--event", "share.send"])
 check("SHARE_ME" in r.stdout and "sam" in r.stdout, "every share is in the sender's audit log")
 shutdown(HOME3); shutil.rmtree(HOME3, ignore_errors=True)
 
+# 21g2. deploy keys: a server's own key, a deploy destination, `pit run --bundle` with no vault
+DK = os.path.join(OUT, "deploy"); os.makedirs(DK)
+denv = dict(os.environ, NO_COLOR="1", PIT_HOME=os.path.join(SP, "no-vault-here"),
+            XDG_CONFIG_HOME=os.path.join(DK, "cfg"), PIT_DEPLOY_STATE=os.path.join(DK, "seen.json"))
+denv.pop("PIT_DEPLOY_KEY", None)
+def dsh(args, ok=True, e=None):
+    r = subprocess.run([PIT] + args, capture_output=True, env=e or denv, text=True, timeout=120)
+    if ok and r.returncode != 0:
+        print("FAILED:", args, r.stdout, r.stderr); sys.exit(1)
+    return r
+r = dsh(["deploy-key", "new"])
+did = re.search(r"PIT-ID-[0-9A-Z\-]+", r.stdout).group(0)
+keyfile = os.path.join(DK, "cfg", "pit", "deploy.key")
+check(os.path.exists(keyfile) and stat.S_IMODE(os.stat(keyfile).st_mode) == 0o600 and not os.path.exists(denv["PIT_HOME"]),
+      "deploy-key new writes a 0600 key and needs no vault")
+check(dsh(["deploy-key", "show"]).stdout.strip() == did, "deploy-key show prints the same identity")
+r = dsh(["deploy-key", "new"], ok=False)
+check(r.returncode != 0 and "--force" in r.stderr, "deploy-key new never silently replaces a key")
+bundle = os.path.join(DK, "app.pitbundle")
+r = sh(["dest", "add", "demo/development", "server", "--kind", "deploy", "--set", f"id={did}", "--set", f"path={bundle}"], ok=False)
+check(r.returncode != 0 and "approval required" in r.stderr and did in r.stderr, "adding a deploy destination needs approval and names the identity")
+approved(["dest", "add", "demo/development", "server", "--kind", "deploy", "--set", f"id={did}", "--set", f"path={bundle}"])
+r = sh(["push", "demo/development", "server", "-y"], ok=False)
+check(r.returncode != 0 and "never pushed to before" in r.stderr, "the first push to a deploy identity needs approval")
+p = spawn(["push", "demo/development", "server"])
+p.expect("first push to deploy identity " + re.escape(did)); p.expect(r"\[y/N\]"); p.sendline("y")
+p.expect("Password: "); p.sendline(PW); p.expect(pexpect.EOF); p.close()
+check(p.exitstatus == 0 and os.path.exists(bundle), "after comparing the identity, the push writes the bundle")
+raw_bundle = open(bundle).read()
+check("rotated-by-tool" not in raw_bundle and stat.S_IMODE(os.stat(bundle).st_mode) == 0o600, "the bundle is ciphertext, written 0600")
+shutil.copy(bundle, bundle + ".old")
+time.sleep(0.01)
+r = sh(["push", "demo/development", "server", "-y"])
+check("server → deploy:" in r.stderr, "later pushes to a confirmed deploy identity need no extra step")
+r = dsh(["run", "--bundle", bundle, "--print-names"])
+check("API_KEY" in r.stdout and "SIGNING_KEY" in r.stdout and "ADMIN_PIN" not in r.stdout and "rotated-by-tool" not in r.stdout,
+      "--print-names lists names only, and one-way secrets are not in the bundle")
+r = dsh(["run", "--bundle", bundle, "--key", keyfile, "--", "sh", "-c",
+         'test "$API_KEY" = rotated-by-tool && test -n "$SESSION" && test -f "$PIT_FILE_SIGNING_KEY" && test "$PIT_CHANNEL" = development && echo present'])
+check(r.stdout.strip() == "present" and "rotated-by-tool" not in r.stdout + r.stderr, "run --bundle gives the program the values, with no vault or agent")
+kenv = dict(denv, PIT_DEPLOY_KEY=open(keyfile).read().strip(), XDG_CONFIG_HOME=os.path.join(DK, "empty"))
+r = dsh(["run", "--bundle", bundle, "--", "sh", "-c", 'test -n "$API_KEY" && test -z "$PIT_DEPLOY_KEY" && echo present'], e=kenv)
+check(r.stdout.strip() == "present", "the key can come from PIT_DEPLOY_KEY, which the program does not see")
+r = dsh(["run", "--bundle", bundle + ".old", "--", "true"], ok=False)
+check(r.returncode != 0 and "older" in r.stderr, "an older bundle is refused once a newer one was used")
+dsh(["run", "--bundle", bundle, "--", "true"])
+check(True, "the same bundle can be used again (a restart)")
+dsh(["deploy-key", "new", "--out", os.path.join(DK, "other.key")])
+r = dsh(["run", "--bundle", bundle, "--key", os.path.join(DK, "other.key"), "--", "true"], ok=False)
+check(r.returncode != 0 and "not for this key" in r.stderr, "another deploy key cannot open the bundle")
+r = sh(["log", "--event", "push"])
+check("server" in r.stdout, "deploy pushes are in the audit log")
+sh(["dest", "rm", "demo/development", "server"])
+
+# 21g3. team channels: one channel shared with another vault through a shared folder
+HOME4 = os.path.join(SP, "pit-home-4"); shutil.rmtree(HOME4, ignore_errors=True)
+env4 = dict(env, PIT_HOME=HOME4)
+def sh4(args, stdin=None, ok=True):
+    r = subprocess.run([PIT] + args, input=stdin, capture_output=True, env=env4, text=True, timeout=120)
+    if ok and r.returncode != 0:
+        print("FAILED:", args, r.stdout, r.stderr); sys.exit(1)
+    return r
+def approved4(args):
+    p = pexpect.spawn(PIT, args, env=env4, encoding="utf-8", timeout=60)
+    if p.expect(["Password: ", pexpect.EOF]) == 0:
+        p.sendline(PW2); p.expect(pexpect.EOF)
+    p.close()
+    if p.exitstatus != 0:
+        print("FAILED:", args, p.before); sys.exit(1)
+    return p.before
+p = pexpect.spawn(PIT, ["init", "--name", "bea", "--no-touch-id"], env=env4, encoding="utf-8", timeout=60)
+p.expect("New password: "); p.sendline(PW2); p.expect("Repeat it: "); p.sendline(PW2)
+p.expect(r"(PIT-R-[0-9A-Z\-]+)"); c4 = p.match.group(1)
+p.expect("type the last group"); p.sendline(c4.split("-")[-2]); p.expect(pexpect.EOF)
+approved4(["settings", "approval_window_secs", "0"])
+aid = sh(["identity"]).stdout.strip()
+bid = sh4(["identity"]).stdout.strip()
+TEAM = os.path.join(OUT, "team"); os.makedirs(TEAM)
+sh(["channel", "add", "demo/team"])
+sh(["set", "demo/team", "TEAM_KEY"], stdin="team-v1\n")
+r = sh(["channel", "share", "demo/team", "--to", f"bea={bid}", "--trust"], ok=False)
+check(r.returncode != 0 and "approval required" in r.stderr, "sharing a channel always needs approval")
+p = spawn(["channel", "share", "demo/team", "--to", f"bea={bid}", "--trust"])
+p.expect("Password: "); p.sendline(PW); p.expect("team_target"); p.expect(pexpect.EOF)
+check(True, "sharing a channel asks for a team target first")
+approved(["settings", "team_target", f"dir:{TEAM}"])
+approved4(["settings", "team_target", f"dir:{TEAM}"])
+p = spawn(["channel", "share", "demo/team", "--to", bid])
+p.expect("Password: "); p.sendline(PW); p.expect("not a confirmed contact"); p.expect(pexpect.EOF)
+check(True, "sharing with an identity never confirmed asks to compare it first")
+r = raw("channel.share", {"project": "demo", "channel": "team", "to": [f"bea={bid}"], "trust": True}, client="mcp")
+check(r.get("error", {}).get("code") == "refused", "AI clients cannot share channels")
+out = approved(["channel", "share", "demo/team", "--to", f"bea={bid}", "--trust"])
+check("shared with bea" in out and "team:bea" in out, "the channel is shared and sent to the new member")
+drops = [f for f in os.listdir(TEAM) if f.endswith(".pitchannel")]
+check(len(drops) == 1 and "team-v1" not in open(os.path.join(TEAM, drops[0])).read(), "the team bundle is ciphertext")
+r = sh(["channel", "members", "demo/team"])
+check("bea" in r.stdout and bid in r.stdout, "channel members lists who receives it")
+r = sh(["set", "demo/team", "TEAM_PIN", "-p", "hashed"], stdin="1234\n", ok=False)
+check(r.returncode != 0 and "its team (1 member(s))" in r.stderr, "storing a team channel's secret one-way needs confirmation")
+r = sh4(["team", "pull"])
+check("not a contact yet" in r.stderr and aid in r.stderr, "a bundle from an unconfirmed sender is held back")
+r = sh4(["team", "pull", "--accept", "--trust", aid], ok=False)
+check(r.returncode != 0 and "approval" in r.stderr, "accepting a new team channel needs approval")
+out = approved4(["team", "pull", "--accept", "--trust", aid])
+check("demo/team from tester (new, read-only)" in out, "the recipient brings the channel in as a read-only mirror")
+p = pexpect.spawn(PIT, ["reveal", "demo/team", "TEAM_KEY"], env=env4, encoding="utf-8", timeout=60)
+p.expect("Password: "); p.sendline(PW2); p.expect(pexpect.EOF)
+check("team-v1" in p.before, "the mirrored value arrives intact")
+r = sh4(["set", "demo/team", "TEAM_KEY"], stdin="mine\n", ok=False)
+check(r.returncode != 0 and "read-only" in r.stderr and "tester" in r.stderr, "editing a mirrored channel is refused, naming its owner")
+r = sh4(["channel", "members", "demo/team"])
+check("read-only copy of tester" in r.stdout, "channel members shows whose channel a mirror is")
+shutil.copy(os.path.join(TEAM, drops[0]), os.path.join(OUT, "team-v1.bak"))
+sh(["set", "demo/team", "TEAM_KEY"], stdin="team-v2\n")
+r = sh(["push", "demo/team", "-y"])
+check("team:bea" in r.stderr, "a push of a shared channel goes to its members, even with no destinations")
+sh4(["lock"])
+p = pexpect.spawn(PIT, ["unlock"], env=env4, encoding="utf-8", timeout=60)
+p.expect("Password: "); p.sendline(PW2); p.expect("demo/team from tester updated"); p.expect(pexpect.EOF)
+check(True, "unlocking refreshes team channels already accepted")
+shutil.copy(os.path.join(OUT, "team-v1.bak"), os.path.join(TEAM, drops[0]))
+r = sh4(["team", "pull"])
+check("is older" in r.stderr, "an older team bundle is never applied")
+p = pexpect.spawn(PIT, ["reveal", "demo/team", "TEAM_KEY"], env=env4, encoding="utf-8", timeout=60)
+p.expect("Password: "); p.sendline(PW2); p.expect(pexpect.EOF)
+check("team-v2" in p.before, "the mirror keeps the newer value")
+out = approved(["channel", "unshare", "demo/team", "--member", "bea"])
+check("pit rotate" in out and not [f for f in os.listdir(TEAM) if f.endswith(".pitchannel")], "unsharing stops sending, removes their bundle and says to rotate")
+shutdown(HOME4); shutil.rmtree(HOME4, ignore_errors=True)
+
 # 21h. channels inside channels
 r = sh(["channel", "add", "demo/staging/eu/fra"])
 check("also created demo/staging, demo/staging/eu" in r.stderr, "adding a deep channel creates the channels above it")
@@ -654,6 +797,451 @@ p.send("share "); p.expect("--to"); p.sendcontrol("u")
 p.send("reveal demo/development/\t"); p.expect("feature-x"); p.sendcontrol("u")
 p.sendline("exit"); p.expect(pexpect.EOF)
 check(True, "the console shows hints as you type and completes nested channels")
+
+# 21j. more destinations (ADR-0003): kubernetes through a stand-in kubectl; the API rails
+# (AWS, Cloudflare, Netlify, Railway, Render, Supabase) against a stand-in server.
+FAKES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fakes")
+FAKE_KUBE = os.path.join(OUT, "kube"); os.makedirs(FAKE_KUBE)
+real_path = env["PATH"]
+def restart_agent(binary, **extra):
+    sh(["lock"]); stop_agent()
+    for k in ("PIT_TEST_API_BASE",): env.pop(k, None)
+    env.update(extra)
+    p = pexpect.spawn(binary, ["unlock"], env=env, encoding="utf-8", timeout=60); p.expect("Password: "); p.sendline(PW); p.expect(pexpect.EOF)
+restart_agent(PIT, PATH=FAKES + ":" + real_path, FAKE_KUBE=FAKE_KUBE)
+sh(["channel", "add", "demo/rails"])
+RV = "rail-value-77"
+sh(["set", "demo/rails", "RAIL_TOKEN"], stdin=RV + "\n")
+with open(os.path.join(OUT, "rail.bin"), "wb") as f: f.write(b"\x00\xffrail-bin")
+sh(["set", "demo/rails", "RAIL_FILE", "--file", os.path.join(OUT, "rail.bin")])
+out = approved(["connect", "kubernetes", "--use-cli"])
+check("context fake-cluster" in out, "pit connect kubernetes borrows kubectl's current context")
+approved(["dest", "add", "demo/rails", "k8s", "--kind", "kubernetes", "--set", "namespace=web", "--set", "name=app-secrets", "--select", "RAIL_TOKEN", "--select", "RAIL_FILE"])
+r = sh(["diff", "demo/rails"])
+check("not pushed yet: RAIL_TOKEN" in r.stdout, "kubernetes diff: a missing Secret has no keys")
+r = sh(["push", "demo/rails", "k8s", "-y"])
+check("kubernetes:web/app-secrets" in r.stderr + r.stdout, "push to kubernetes reports the address")
+man = json.loads(open(os.path.join(FAKE_KUBE, "stdin.log")).read().strip().splitlines()[-1])
+check(man["metadata"] == {"name": "app-secrets", "namespace": "web"} and base64.b64decode(man["data"]["RAIL_TOKEN"]) == RV.encode()
+      and base64.b64decode(man["data"]["RAIL_FILE"]) == b"\x00\xffrail-bin", "kubectl reads the Secret manifest on stdin; file secrets go byte-exact")
+argv = open(os.path.join(FAKE_KUBE, "argv.log")).read()
+check(RV not in argv and base64.b64encode(RV.encode()).decode() not in argv and "--server-side" in argv, "no value reaches kubectl's argv; apply is server-side")
+r = sh(["diff", "demo/rails"])
+check(re.search(r"k8s[\s\S]*in both: 2", r.stdout) is not None, "kubernetes diff reads the Secret's keys only")
+approved(["dest", "edit", "demo/rails", "k8s", "--set", "namespace=Not_Valid"])
+r = sh(["push", "demo/rails", "k8s", "-y"], ok=False)
+check("namespace `Not_Valid` is not valid" in r.stdout + r.stderr, "kubernetes settings are checked before kubectl runs")
+sh(["dest", "rm", "demo/rails", "k8s"])
+
+# The API rails need PIT_TEST_API_BASE, which only e2e builds honour (ADR-0013).
+DEBUG_BIN = os.environ.get("PIT_DEBUG_BIN") or PIT
+if not os.path.exists(DEBUG_BIN):
+    print("SKIP API rails (aws, cloudflare, netlify, railway, render, supabase): no debug build at", DEBUG_BIN, "- run `cargo build`")
+else:
+    port_file = os.path.join(OUT, "api.port"); api_log = os.path.join(OUT, "api.log")
+    srv = subprocess.Popen([sys.executable, "-I", os.path.join(FAKES, "api_server.py"), port_file, api_log])
+    for _ in range(50):
+        if os.path.exists(port_file) and open(port_file).read(): break
+        time.sleep(0.1)
+    restart_agent(DEBUG_BIN, PATH=FAKES + ":" + real_path, PIT_TEST_API_BASE="http://127.0.0.1:" + open(port_file).read())
+    def reqs():
+        return [json.loads(l) for l in open(api_log)] if os.path.exists(api_log) else []
+    def connect_token(kind, token, name=None):
+        p = spawn(["connect", kind] + (["--name", name] if name else []))
+        p.expect("Token: "); p.sendline(token)
+        if p.expect(["Password: ", pexpect.EOF]) == 0: p.sendline(PW); p.expect(pexpect.EOF)
+        p.close(); return p.exitstatus, p.before
+    code, out = connect_token("cloudflare", "wrong-token")
+    check(code != 0 and "401" in out, "a token the service refuses is not stored")
+    for kind, who in [("cloudflare", "API token (active)"), ("netlify", "me@example.test"), ("railway", "me@example.test"), ("render", "My Team"), ("supabase", "1 project")]:
+        code, out = connect_token(kind, "fake-api-token")
+        check(code == 0 and who in out, f"pit connect {kind} checks the token with the service")
+    code, out = connect_token("aws", "AKIAFAKEFAKEFAKE0001:fake/aws+secret")
+    check(code == 0 and "arn:aws:iam::123456789012:user/pit" in out, "pit connect aws: access key checked with STS (signature verified by the stand-in)")
+    out = approved(["connect", "aws", "--use-cli", "--name", "aws-cli"])
+    check("arn:aws:iam::" in out, "pit connect aws --use-cli borrows the aws CLI's credentials")
+    dests = [
+        ("cf", "cloudflare", ["account=acc1", "script=worker"]),
+        ("nl", "netlify", ["site_id=site1", "context=production"]),
+        ("rw", "railway", ["project=p1", "environment=e1", "service=s1"]),
+        ("rd", "render", ["service=srv-1"]),
+        ("sb", "supabase", ["project=ref1"]),
+        ("sm", "aws-secrets", ["region=eu-west-1", "prefix=demo/rails/"]),
+        ("smj", "aws-secrets", ["region=eu-west-1", "secret_id=demo-rails"]),
+        ("ps", "aws-ssm", ["region=eu-west-1", "path=/demo/rails"]),
+    ]
+    for name, kind, sets in dests:
+        approved(["dest", "add", "demo/rails", name, "--kind", kind, "--select", "RAIL_TOKEN"] + sum([["--set", s] for s in sets], []))
+    approved(["dest", "edit", "demo/rails", "ps", "--connection", "aws-cli"])
+    open(api_log, "w").close()
+    r = sh(["push", "demo/rails", "-y"])
+    check(r.stdout.count("1 key(s)") + r.stderr.count("1 key(s)") == len(dests), "push reaches every API destination")
+    log = reqs()
+    def find(method, path_part, target=None):
+        return [q for q in log if q["method"] == method and path_part in q["path"] and (target is None or q["headers"].get("x-amz-target") == target)]
+    check(all(RV not in q["path"] and all(RV not in v for v in q["headers"].values()) for q in log), "no value appears in a URL or a header")
+    cf = find("PUT", "/client/v4/accounts/acc1/workers/scripts/worker/secrets")
+    check(cf and json.loads(cf[0]["body"]) == {"name": "RAIL_TOKEN", "text": RV, "type": "secret_text"}, "cloudflare: PUT secret {name, text, type}")
+    nl = find("POST", "/api/v1/accounts/acct1/env?site_id=site1")
+    check(find("PATCH", "/api/v1/accounts/acct1/env/RAIL_TOKEN?site_id=site1") and nl and json.loads(nl[0]["body"]) == [{"key": "RAIL_TOKEN", "values": [{"context": "production", "value": RV}]}], "netlify: account looked up from the site; a new variable is created")
+    rw = find("POST", "/graphql/v2")
+    check(rw and json.loads(rw[0]["body"])["variables"]["input"] == {"projectId": "p1", "environmentId": "e1", "serviceId": "s1", "variables": {"RAIL_TOKEN": RV}} and "variableCollectionUpsert" in json.loads(rw[0]["body"])["query"], "railway: variableCollectionUpsert with values in GraphQL variables")
+    rd = find("PUT", "/v1/services/srv-1/env-vars/RAIL_TOKEN")
+    check(rd and json.loads(rd[0]["body"]) == {"value": RV}, "render: PUT one variable")
+    sb = find("POST", "/v1/projects/ref1/secrets")
+    check(sb and json.loads(sb[0]["body"]) == [{"name": "RAIL_TOKEN", "value": RV}], "supabase: POST secrets [{name, value}]")
+    check(find("POST", "/", "secretsmanager.PutSecretValue") and json.loads(find("POST", "/", "secretsmanager.CreateSecret")[0]["body"]) == {"Name": "demo/rails/RAIL_TOKEN", "SecretString": RV}, "aws-secrets: a missing secret is created under the prefix")
+    smj = [json.loads(q["body"]) for q in find("POST", "/", "secretsmanager.CreateSecret") if "demo-rails" in q["body"]]
+    check(smj and json.loads(smj[0]["SecretString"]) == {"RAIL_TOKEN": RV}, "aws-secrets: secret_id holds the channel as one JSON object")
+    ps = find("POST", "/", "AmazonSSM.PutParameter")
+    check(ps and json.loads(ps[0]["body"]) == {"Name": "/demo/rails/RAIL_TOKEN", "Value": RV, "Type": "SecureString", "Overwrite": True} and ps[0]["headers"].get("x-amz-security-token") == "fake-session", "aws-ssm: SecureString parameter, signed with the aws CLI's session")
+    open(api_log, "w").close()
+    r = sh(["diff", "demo/rails"])
+    log = reqs()
+    check(re.search(r"cf[\s\S]*in both: 1", r.stdout) and re.search(r"sb[\s\S]*in both: 1", r.stdout) and re.search(r"sm →[\s\S]*in both: 1", r.stdout) and re.search(r"ps[\s\S]*in both: 1", r.stdout), "diff lists names at cloudflare, supabase, aws-secrets and aws-ssm")
+    check(re.search(r"smj[^\n]*\n\s+this kind cannot be listed", r.stdout) and re.search(r"rd[^\n]*\n\s+this kind cannot be listed", r.stdout), "diff does not read a JSON secret or Render's variables (they come with values)")
+    check(not any(t in json.dumps(log) for t in ("GetSecretValue", "GetParameter\"", "WithDecryption")), "diff never asks AWS for a value")
+    approved(["dest", "add", "demo/rails", "bad", "--kind", "aws-secrets", "--set", "region=eu-west-1", "--set", "prefix=a/", "--set", "secret_id=b"])
+    r = sh(["push", "demo/rails", "bad", "-y"], ok=False)
+    check(r.returncode != 0 and "exactly one of `secret_id`" in r.stdout + r.stderr, "aws-secrets refuses both secret_id and prefix, before anything is sent")
+    for name, _, _ in dests + [("bad", 0, 0)]:
+        sh(["dest", "rm", "demo/rails", name])
+    srv.terminate(); srv.wait()
+restart_agent(PIT, PATH=real_path)
+env.pop("FAKE_KUBE", None)
+
+# 21k. rotation reminders and pit rotate (ADR-0004), inventory (ADR-0005), drift since the last push (ADR-0006)
+sh(["channel", "add", "demo/rot"])
+sh(["set", "demo/rot", "ROT_KEY"], stdin="first-value\n")
+sh(["set", "demo/rot", "GEN_KEY", "--generate", "24"])
+sh(["set", "demo/rot", "CERT"], stdin="cert-value\n")
+os.makedirs(os.path.join(OUT, "rot"))
+renv = os.path.join(OUT, "rot", ".env")
+approved(["dest", "add", "demo/rot", "renv", "--kind", "dotenv", "--set", f"path={renv}", "--select", "*"])
+r = sh(["diff", "demo/rot"])
+check("(values compared)" in r.stdout and "no push recorded" in r.stdout and "not pushed yet: ROT_KEY" in r.stdout, "diff says which check it made, before any push")
+sh(["push", "demo/rot", "-y"])
+r = sh(["diff", "demo/rot"])
+check("in both: 4" in r.stdout and "changed since" not in r.stdout and "differs there" not in r.stdout and "last push" in r.stdout, "right after a push, diff finds no drift")
+
+r = sh(["edit", "demo/rot", "ROT_KEY", "--rotate-every", "90"], ok=False)
+check(r.returncode != 0 and "90d" in r.stderr, "a rotation period without a unit is refused, with a hint")
+r = sh(["edit", "demo/rot", "GEN_KEY", "--rotate-every", "10d"])
+check("rotation: every 10d" in r.stderr and "next by" in r.stderr, "edit says when the secret is next due")
+sh(["edit", "demo/rot", "ROT_KEY", "--rotate-every", "5d"])
+sh(["edit", "demo/rot", "CERT", "--expires", "2020-01-01", "--owner", "ops team", "--used-by", "api,worker", "--url", "https://issuer.example/keys"])
+r = sh(["due"])
+o = r.stdout
+check(all(x in o for x in ("CERT", "ROT_KEY", "GEN_KEY")) and o.index("overdue") < o.index("CERT") < o.index("due within 14d") < o.index("ROT_KEY") < o.index("GEN_KEY"), "pit due lists overdue first, then the soonest")
+check(re.search(r"CERT\s+expired\s+2020-01-01", o) is not None, "pit due lists a secret past the expiry its issuer set")
+r = sh(["due", "--within", "7d"])
+check("ROT_KEY" in r.stdout and "GEN_KEY" not in r.stdout, "pit due --within narrows the window")
+r = sh(["status"])
+check("1 secret overdue and 2 more due within 14 days" in r.stderr and "pit due" in r.stderr, "pit status adds one line about what is due")
+r = sh(["doctor"], ok=False)
+check(r.returncode == 1 and "1 secret overdue and 2 more" in r.stderr, "pit doctor reports overdue rotation or expiry as a problem")
+r = sh(["ls", "demo/rot"])
+check(re.search(r"ROT_KEY\s.*rotate in \dd", r.stdout) and re.search(r"CERT\s.*expired", r.stdout) and "ops team" not in r.stdout, "ls marks what is due, and keeps inventory out of the list")
+r = sh(["ls", "demo/rot", "CERT"])
+check(all(x in r.stdout for x in ("ops team", "api, worker", "https://issuer.example/keys", "2020-01-01 (expired", "demo/rot → renv (dotenv)")) and "cert-value" not in r.stdout, "ls SCOPE NAME shows owner, users, url, expiry and destinations, never the value")
+r = raw("due", {}, client="mcp")
+check(r["ok"] and [i["name"] for i in r["data"]["items"]] == ["CERT", "ROT_KEY", "GEN_KEY"] and "first-value" not in json.dumps(r), "AI clients can list what is due (names and dates only)")
+
+# a connection token's rotation reminder, and its age
+r = raw("conn.add", {"name": "gh-test", "kind": "github", "mode": "token", "token": "tok", "skip_verify": True, "rotate_every_secs": 30 * 86400}, {"password": PW})
+check(r["ok"], "a connection can be made with a rotation period")
+sh(["edit", "--connection", "gh-test", "--rotate-every", "3d"])
+r = sh(["connections"])
+# 3 days from now prints as 3d within the same second, 2d after it.
+check(re.search(r"gh-test .*token 0d old · rotate in [23]d", r.stdout) is not None, "pit connections shows the token's age and next rotation" + ("" if "rotate in" in r.stdout else " — got: " + r.stdout))
+r = sh(["due"])
+check("connection gh-test" in r.stdout, "pit due lists connection tokens")
+r = sh(["edit", "--connection", "gh-test", "--owner", "x"], ok=False)
+check(r.returncode != 0 and "--rotate-every only" in r.stderr, "editing a connection takes only a rotation period")
+approved(["disconnect", "gh-test"])
+
+# pit rotate: a rotate command's output becomes the value; the old one goes to history
+r = sh(["edit", "demo/rot", "ROT_KEY", "--rotate-command", "echo rotated-by-command"], ok=False)
+check(r.returncode != 0 and "approval" in r.stderr, "setting a rotate command always needs approval")
+approved(["edit", "demo/rot", "ROT_KEY", "--rotate-command", "echo rotated-by-command"])
+for op, args in (("secret.rotate", {"scope": "demo/rot", "name": "ROT_KEY"}), ("secret.rotate_command", {"scope": "demo/rot", "name": "ROT_KEY", "command": "true"})):
+    r = raw(op, args, client="mcp")
+    check(r.get("error", {}).get("code") == "refused", f"{op} is refused to AI clients")
+r = raw("secret.info", {"scope": "demo/rot", "name": "ROT_KEY"}, client="mcp")
+check(r["ok"] and r["data"]["rotate_command"] == "(set)", "an AI client learns only that a rotate command is set")
+p = spawn(["rotate", "demo/rot", "ROT_KEY"])
+p.expect("Password: "); p.sendline(PW)
+p.expect("rotated"); p.expect(r"Push the new value to demo/rot \(renv\) now\?"); p.sendline("n")
+p.expect("still has the old value"); p.expect(pexpect.EOF)
+out = approved(["reveal", "demo/rot", "ROT_KEY"])
+check("rotated-by-command" in out, "pit rotate stores what the rotate command printed, less the newline")
+r = sh(["ls", "demo/rot", "ROT_KEY"])
+check("2 version(s)" in r.stdout and "runs: echo rotated-by-command" in r.stdout, "the old value is kept in history; the detail view shows the command")
+r = sh(["diff", "demo/rot"])
+check("changed since last push: ROT_KEY" in r.stdout and "differs there:  ROT_KEY" in r.stdout, "diff marks a value changed since the last push, and the file still holding the old one")
+before = open(renv).read()
+p = spawn(["rotate", "demo/rot", "GEN_KEY", "--push"]); p.expect("Password: "); p.sendline(PW); p.expect(pexpect.EOF); p.close()
+check(p.exitstatus == 0, "pit rotate --push rotates and pushes")
+after = open(renv).read()
+gen = re.search(r"^GEN_KEY=(.*)$", after, re.M).group(1)
+check(gen not in before and re.fullmatch(r"[A-Za-z0-9_-]{24}", gen) and "ROT_KEY=rotated-by-command" in after, "without a command, rotate generates base64url at the old length")
+r = sh(["diff", "demo/rot"])
+check("changed since" not in r.stdout and "differs there" not in r.stdout, "after pushing, no drift is left")
+open(renv, "w").write(after.replace("rotated-by-command", "edited-by-hand"))
+r = sh(["diff", "demo/rot"])
+check("differs there:  ROT_KEY" in r.stdout and "changed since" not in r.stdout, "diff finds a value edited by hand in the dotenv file")
+r = raw("remote", {"project": "demo", "channel": "rot"}, client="mcp")
+check(r["ok"] and r["data"]["destinations"][0]["differs_there"] == ["ROT_KEY"] and "edited-by-hand" not in json.dumps(r) and "rotated-by-command" not in json.dumps(r), "the diff op returns names and labels, never values")
+
+# 21l. one secret's earlier values (ADR-0001)
+sh(["project", "add", "ver", "--channels", "dev"])
+for v in ("v1-aaaa", "v2-bbbbbb", "v3-cc", "v4-dddddddd"):
+    sh(["set", "ver/dev", "ROLL"], stdin=v + "\n")
+def versions(*args):
+    rows = {}
+    for line in sh(["versions"] + list(args)).stdout.splitlines()[1:]:
+        f = line.split()
+        if f: rows[f[0]] = f
+    return rows
+before = versions("ver/dev", "ROLL")
+check([before[k][4] for k in ("current", "1", "2", "3")] == ["11", "5", "9", "7"] and all(before[k][5] == "sealed" for k in before), "versions lists the current value and each earlier one, newest first, by length and fingerprint")
+check(not any(v in sh(["versions", "ver/dev", "ROLL"]).stdout for v in ("v1-aaaa", "v4-dddddddd")), "versions shows no values")
+r = sh(["rollback", "ver/dev", "ROLL", "--to", "3"], ok=False)
+check(r.returncode != 0 and "approval" in r.stderr, "rollback --to asks for approval")
+r = raw("secret.rollback", {"scope": "ver/dev", "name": "ROLL", "to": 3}, client="mcp")
+check(r.get("error", {}).get("code") == "refused", "rollback is refused to AI clients")
+approved(["rollback", "ver/dev", "ROLL", "--to", "3"])
+after = versions("ver/dev", "ROLL")
+check([after[k][1] for k in ("current", "1", "2", "3")] == [before[k][1] for k in ("3", "current", "1", "2")], "rollback --to 3: version 3 is current, the replaced value is version 1, nothing else moves")
+r = sh(["log", "--event", "secret.rollback", "-n", "1"])
+check(before["3"][1] in r.stdout and before["current"][1] in r.stdout, "the audit entry records the new and the old fingerprint")
+p = spawn(["rollback", "ver/dev", "ROLL", "--to", "9"]); p.expect("Password: "); p.sendline(PW)
+check(p.expect(["1 to 3", pexpect.EOF]) == 0, "rolling back to a version that does not exist says which ones do")
+p.expect(pexpect.EOF)
+r = sh(["reveal", "ver/dev", "ROLL", "--version", "2"], ok=False)
+check(r.returncode != 0 and "approval" in r.stderr and "v3-cc" not in r.stdout, "reveal --version asks for approval")
+check("v3-cc" in approved(["reveal", "ver/dev", "ROLL", "--version", "2"]), "reveal --version shows that earlier value once approved")
+r = raw("secret.reveal", {"scope": "ver/dev", "name": "ROLL", "version": 2}, client="mcp")
+check(r.get("error", {}).get("code") == "refused", "reveal --version is refused to AI clients")
+r = sh(["log", "--event", "reveal", "-n", "1"])
+check('"version":2' in r.stdout and after["2"][1] in r.stdout, "the reveal's audit entry names the version and its fingerprint")
+r = raw("secret.versions", {"scope": "ver/dev", "name": "ROLL"}, client="mcp")
+check(r.get("ok") and len(r["data"]["versions"]) == 4 and "v1-aaaa" not in json.dumps(r), "AI clients may list versions; no values in it")
+sh(["set", "ver/dev", "PIN", "-p", "hashed"], stdin="1111\n")
+sh(["set", "ver/dev", "PIN"], stdin="2222\n")
+check(versions("ver/dev", "PIN")["1"][5] == "one-way", "versions says how each value is stored")
+p = spawn(["reveal", "ver/dev", "PIN", "--version", "1"])
+if p.expect(["Password: ", "one-way"]) == 0:
+    p.sendline(PW); p.expect("one-way")
+p.expect(pexpect.EOF); p.close()
+check(p.exitstatus != 0 and "1111" not in p.before, "a one-way earlier value cannot be revealed")
+
+# 21m. a connection's earlier tokens (ADR-0002), with a stand-in flyctl
+FAKE_FLY_LOG = os.path.join(OUT, "fly-pushes.log")
+stop_agent()
+real_path = env["PATH"]
+env["PATH"] = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fakes") + ":" + real_path
+env["FAKE_FLY_LOG"] = FAKE_FLY_LOG
+p = spawn(["unlock"]); p.expect("Password: "); p.sendline(PW); p.expect(pexpect.EOF)
+def connect(token):
+    p = spawn(["connect", "fly", "--name", "flyc"]); p.expect("Token: "); p.sendline(token)
+    p.expect("Password: "); p.sendline(PW); p.expect(pexpect.EOF)
+def pushed_with():
+    sh(["push", "ver/dev", "flyd", "-y"])
+    return open(FAKE_FLY_LOG).read().split()[-1]
+connect("tok-alpha"); connect("tok-beta")
+rows = versions("--connection", "flyc")
+check(rows["current"][-1] == "beta@fly.test" and rows["1"][-1] == "alpha@fly.test" and "2" not in rows, "replacing a token keeps the old one, with the account it verified as")
+check("tok-" not in sh(["versions", "--connection", "flyc"]).stdout, "connection versions show no tokens")
+approved(["dest", "add", "ver/dev", "flyd", "--kind", "fly", "--set", "app=ver-app", "--connection", "flyc"])
+check(pushed_with() == "beta", "a push uses the current token")
+r = sh(["rollback", "--connection", "flyc"], ok=False)
+check(r.returncode != 0 and "approval" in r.stderr, "rolling back a token asks for approval")
+r = raw("conn.rollback", {"name": "flyc", "skip_verify": True}, client="mcp")
+check(r.get("error", {}).get("code") == "refused", "rolling back a token is refused to AI clients")
+r = raw("conn.versions", {"name": "flyc"}, client="mcp")
+check(r.get("ok") and len(r["data"]["versions"]) == 2, "AI clients may list a connection's tokens (fingerprints only)")
+check("alpha@fly.test" in approved(["rollback", "--connection", "flyc"]), "rollback checks the earlier token with the service")
+check(pushed_with() == "alpha", "after rollback the push uses the earlier token")
+r = sh(["log", "--event", "conn.rollback", "-n", "1"])
+check(rows["1"][1] in r.stdout and rows["current"][1] in r.stdout, "the token rollback is audited with both fingerprints")
+p = spawn(["connect", "fly", "--name", "flyc", "--use-cli"]); p.expect("Password: "); p.sendline(PW); p.expect(pexpect.EOF)
+rows = versions("--connection", "flyc")
+check(rows["1"][-1] == "alpha@fly.test" and rows["2"][-1] == "beta@fly.test", "moving to the CLI's sign-in keeps the earlier tokens")
+out = approved(["rollback", "--connection", "flyc", "--to", "2", "--skip-verify"])
+check("not checked" in out and pushed_with() == "beta", "rollback --to 2 --skip-verify puts that token back in use")
+sh(["dest", "rm", "ver/dev", "flyd"])
+approved(["disconnect", "flyc"])
+connect("tok-gamma")
+rows = versions("--connection", "flyc")
+check(list(rows) == ["current"], "disconnect removes the earlier tokens with the connection")
+approved(["disconnect", "flyc"])
+stop_agent()
+env["PATH"] = real_path; del env["FAKE_FLY_LOG"]
+p = spawn(["unlock"]); p.expect("Password: "); p.sendline(PW); p.expect(pexpect.EOF)
+
+# 21n. rekey (ADR-0011): a new vault key; every value, earlier value, generation, factor and
+# fingerprint survives, and a crash before or after the switch leaves one whole vault.
+HOMER = os.path.join(SP, "pit-home-rekey"); shutil.rmtree(HOMER, ignore_errors=True)
+envr = dict(env, PIT_HOME=HOMER)
+def shr(args, stdin=None, ok=True, e=None):
+    r = subprocess.run([PIT] + args, input=stdin, capture_output=True, env=e or envr, text=True, timeout=120)
+    if ok and r.returncode != 0:
+        print("FAILED:", args, r.stdout, r.stderr); sys.exit(1)
+    return r
+def spr(args, e=None):
+    return pexpect.spawn(PIT, args, env=e or envr, encoding="utf-8", timeout=90)
+def approvedr(args, pw):
+    p = spr(args)
+    if p.expect(["Password: ", pexpect.EOF]) == 0:
+        p.sendline(pw); p.expect(pexpect.EOF)
+    p.close()
+    if p.exitstatus != 0:
+        print("FAILED:", args, p.before); sys.exit(1)
+    return p.before
+def rawr(op, args, auth=None):
+    c = _s.socket(_s.AF_UNIX); c.connect(SOCK(HOMER))
+    c.sendall((json.dumps({"op": op, "args": args, "auth": auth, "client": "cli"}) + "\n").encode())
+    data = b""
+    while not data.endswith(b"\n"):
+        chunk = c.recv(65536)
+        if not chunk: break
+        data += chunk
+    return json.loads(data)
+def reveal_r(name, pw):
+    return approvedr(["reveal", "rk/dev", name], pw)
+def rekey(pw, rcode, e=None):
+    p = spr(["rekey"], e); p.expect("Password: "); p.sendline(pw)
+    p.expect(r"Recovery code \(Enter for a new one\): "); p.sendline(rcode)
+    return p
+p = spr(["init", "--name", "rk", "--no-touch-id"])
+p.expect("New password: "); p.sendline(PW); p.expect("Repeat it: "); p.sendline(PW)
+p.expect(r"(PIT-R-[0-9A-Z\-]+)"); rcode = p.match.group(1)
+p.expect("type the last group"); p.sendline(rcode.split("-")[-2]); p.expect(pexpect.EOF)
+approvedr(["settings", "approval_window_secs", "0"], PW)
+shr(["project", "add", "rk", "--channels", "dev"])
+shr(["set", "rk/dev", "TOKEN"], stdin="first-value\n")
+shr(["set", "rk/dev", "TOKEN"], stdin="second-value\n")
+shr(["set", "rk/dev", "PIN", "-p", "hashed"], stdin="1234\n")
+shr(["set", "rk/dev", "URL", "-p", "plain"], stdin="https://rk.test\n")
+r = rawr("conn.add", {"name": "flyrk", "kind": "fly", "token": "fly-token-rk", "skip_verify": True}, {"password": PW})
+check(r["ok"], "a connection token is stored before the rekey")
+gen_before = int(re.search(r"current generation (\d+)", shr(["history"]).stdout).group(1))
+listing = shr(["ls"]).stdout
+hdr_before = json.load(open(os.path.join(HOMER, "vault/header.json")))
+r = shr(["rekey"], ok=False)
+check(r.returncode != 0 and "terminal" in r.stderr, "rekey without a terminal is refused")
+c = _s.socket(_s.AF_UNIX); c.connect(SOCK(HOMER))
+c.sendall((json.dumps({"op": "rekey", "args": {}, "auth": {"password": PW}, "client": "mcp"}) + "\n").encode())
+ai = json.loads(c.recv(65536))
+check((ai.get("error") or {}).get("code") == "refused", "an AI client cannot rekey")
+p = rekey("wrong wrong wrong wrong", rcode); p.expect("denied"); p.expect(pexpect.EOF)
+check(json.load(open(os.path.join(HOMER, "vault/header.json"))) == hdr_before, "a wrong password changes nothing")
+time.sleep(1)
+p = rekey(PW, rcode)
+for step in ["checked your password", "checked your recovery code", "re-encrypted 3 sealed values", "earlier generation",
+             "re-encrypted the audit log", "wrapped the new key for: password, recovery code", "switched to the new key"]:
+    p.expect(step)
+p.expect("snapshots taken before now"); p.expect(pexpect.EOF); p.close()
+check(p.exitstatus == 0, "pit rekey prints each step and finishes")
+hdr = json.load(open(os.path.join(HOMER, "vault/header.json")))
+check(hdr["vault_id"] == hdr_before["vault_id"] and all(a["wrapped"] != b["wrapped"] for a in hdr["slots"] for b in hdr_before["slots"]), "every key slot is rewrapped; the vault id stays")
+check(not os.path.exists(os.path.join(HOMER, "vault/rekey")), "no staging folder is left behind")
+check(shr(["ls"]).stdout == listing, "after a rekey the listing and every fingerprint are unchanged")
+check("second-value" in reveal_r("TOKEN", PW), "a sealed value reveals after the rekey")
+check("match" in shr(["verify", "rk/dev", "PIN"], stdin="1234\n").stderr, "a one-way value still verifies")
+approvedr(["rollback", "rk/dev", "TOKEN"], PW)
+check("first-value" in reveal_r("TOKEN", PW), "an earlier value (sealed under the old key) rolls back after the rekey")
+approvedr(["history", "--restore", str(gen_before)], PW)
+check("second-value" in reveal_r("TOKEN", PW), "a generation saved before the rekey restores and opens")
+r = rawr("bundle.export", {"projects": ["rk"], "passphrase": PW2, "connections": True}, {"password": PW})
+check(r["ok"] and r["data"]["bundle_b64"], "the connection token opens after the rekey")
+r = shr(["log"])
+check("ALTERED" not in r.stderr and "rekey" in r.stdout, "the re-encrypted audit log verifies and records the rekey")
+shr(["lock"])
+p = spr(["unlock"]); p.expect("Password: "); p.sendline(PW); p.expect("unlocked"); p.expect(pexpect.EOF)
+check(True, "the password unlocks the rekeyed vault")
+# With an authenticator enrolled, rekey asks for a code too. Leaving the recovery code empty
+# issues a new one; the old one stops working.
+p = spr(["mfa", "totp"]); p.expect(r"enter this key by hand: ([A-Z2-7]+)"); sec_r = p.match.group(1)
+p.expect("Code shown in the app: "); p.sendline(totp(sec_r))
+p.expect("Password: "); p.sendline(PW); p.expect("authenticator enrolled"); p.expect(pexpect.EOF)
+time.sleep(31)
+p = rekey(PW, ""); p.expect("Authenticator code: "); p.sendline(totp(sec_r)); p.expect("checked your second factor")
+p.expect("a NEW recovery code"); p.expect(r"(PIT-R-[0-9A-Z\-]+)"); rcode2 = p.match.group(1)
+p.expect("Press Enter"); p.sendline(""); p.expect(pexpect.EOF)
+check(True, "rekey asks for the authenticator code when one is enrolled")
+p = spr(["mfa", "totp-off"]); p.expect("Authenticator code or password: "); p.sendline(PW); p.expect("authenticator removed"); p.expect(pexpect.EOF)
+shr(["lock"])
+p = spr(["recover"]); p.expect("Code: "); p.sendline(rcode); p.expect("denied"); p.expect(pexpect.EOF)
+time.sleep(1)
+p = spr(["recover"]); p.expect("Code: "); p.sendline(rcode2)
+p.expect("New password: "); p.sendline(PW2); p.expect("Repeat it: "); p.sendline(PW2); p.expect("password replaced"); p.expect(pexpect.EOF)
+check(True, "without the old recovery code a new one is issued, and it opens the vault")
+# A crash before the switch leaves the old vault; a crash after it is finished on the next open.
+listing = shr(["ls"]).stdout
+shr(["lock"]); shutdown(HOMER); time.sleep(1)
+hdr_before = json.load(open(os.path.join(HOMER, "vault/header.json")))
+p = spr(["unlock"], dict(envr, PIT_TEST_FAULT="rekey-before-commit")); p.expect("Password: "); p.sendline(PW2); p.expect(pexpect.EOF)
+p = rekey(PW2, rcode2, dict(envr, PIT_TEST_FAULT="rekey-before-commit")); p.expect(pexpect.EOF); p.close()
+check(p.exitstatus != 0 and json.load(open(os.path.join(HOMER, "vault/header.json"))) == hdr_before, "a crash before the switch leaves the old vault in place")
+time.sleep(1)
+p = spr(["unlock"]); p.expect("Password: "); p.sendline(PW2); p.expect("unlocked"); p.expect(pexpect.EOF)
+check(shr(["ls"]).stdout == listing and "second-value" in reveal_r("TOKEN", PW2), "the old vault opens after a crash before the switch")
+shr(["lock"]); shutdown(HOMER); time.sleep(1)
+p = spr(["unlock"], dict(envr, PIT_TEST_FAULT="rekey-after-commit")); p.expect("Password: "); p.sendline(PW2); p.expect(pexpect.EOF)
+p = rekey(PW2, rcode2, dict(envr, PIT_TEST_FAULT="rekey-after-commit")); p.expect(pexpect.EOF); p.close()
+check(p.exitstatus != 0 and os.path.exists(os.path.join(HOMER, "vault/rekey/plan.json")), "a crash right after the switch leaves a committed plan")
+time.sleep(1)
+p = spr(["unlock"]); p.expect("Password: "); p.sendline(PW2); p.expect("unlocked"); p.expect(pexpect.EOF)
+check(not os.path.exists(os.path.join(HOMER, "vault/rekey")) and json.load(open(os.path.join(HOMER, "vault/header.json"))) != hdr_before, "the next open finishes the switch")
+check(shr(["ls"]).stdout == listing and "second-value" in reveal_r("TOKEN", PW2), "the finished vault opens with every value")
+check("ALTERED" not in shr(["log"]).stderr, "the audit log verifies after a finished switch")
+shr(["lock"])
+p = spr(["recover"]); p.expect("Code: "); p.sendline(rcode2)
+p.expect("New password: "); p.sendline(PW); p.expect("Repeat it: "); p.sendline(PW); p.expect("password replaced"); p.expect(pexpect.EOF)
+check(True, "the recovery code opens the vault after a finished switch")
+shr(["lock"]); shutdown(HOMER); shutil.rmtree(HOMER, ignore_errors=True)
+
+# 21o. a second machine follows this vault through a backup folder (ADR-0008)
+HOME4 = os.path.join(SP, "pit-home-4"); shutil.rmtree(HOME4, ignore_errors=True)
+env4 = dict(env, PIT_HOME=HOME4)
+def sh4(args, stdin=None, ok=True):
+    r = subprocess.run([PIT] + args, input=stdin, capture_output=True, env=env4, text=True, timeout=120)
+    if ok and r.returncode != 0:
+        print("FAILED:", args, r.stdout, r.stderr); sys.exit(1)
+    return r
+sh(["set", "demo/development", "FOLLOW_A"], stdin="a-1\n")
+sh(["backup", "sync"])
+r = sh4(["follow", "dir:" + NAS])
+check("following dir:" in r.stderr and "read-only" in r.stderr, "pit follow restores the newest backup on a second machine")
+r = sh4(["status"])
+check(re.search(r"following dir:\S+, updated \d{4}-", r.stdout) is not None, "status says what the vault follows and when it was updated")
+p = pexpect.spawn(PIT, ["unlock"], env=env4, encoding="utf-8", timeout=60); p.expect("Password: "); p.sendline(PW); p.expect("unlocked"); p.expect(pexpect.EOF)
+check("FOLLOW_A" in sh4(["ls", "demo"]).stdout, "the follower opens with the main machine's password and holds its secrets")
+sh(["set", "demo/development", "FOLLOW_B"], stdin="b-2\n")
+sh(["backup", "sync"])
+r = sh4(["follow", "--now"])
+check("updated to generation" in r.stderr or "up to date" in r.stderr, "pit follow --now checks the target")
+check("FOLLOW_B" in sh4(["ls", "demo"]).stdout, "the follower sees a change made on the main machine, without unlocking again")
+r = sh4(["follow", "--now"])
+check("up to date" in r.stderr, "a second check finds nothing newer")
+r = sh4(["set", "demo/development", "LOCAL_ONLY"], stdin="x\n", ok=False)
+check(r.returncode != 0 and "read-only" in r.stderr and "pit follow --off" in r.stderr, "a following vault refuses changes, and says how to make them")
+r = sh4(["settings", "idle_secs", "600"], ok=False)
+check(r.returncode != 0 and "read-only" in r.stderr, "settings are read-only too")
+newest = sorted(n for n in os.listdir(NAS) if n.endswith(".pitvault"))
+oldest = min(newest, key=lambda n: os.path.getmtime(os.path.join(NAS, n)))
+fake = re.sub(r"-g\d+\.pitvault$", "-g999999.pitvault", re.sub(r"-\d{8}-\d{6}-", "-29991231-235959-", oldest))
+shutil.copy(os.path.join(NAS, oldest), os.path.join(NAS, fake))
+r = sh4(["follow", "--now"], ok=False)
+check(r.returncode != 0 and "older than generation" in r.stderr, "an older snapshot is never applied, whatever its name says")
+os.remove(os.path.join(NAS, fake))
+check("FOLLOW_B" in sh4(["ls", "demo"]).stdout, "the refused snapshot left the vault as it was")
+p = pexpect.spawn(PIT, ["follow", "--off"], env=env4, encoding="utf-8", timeout=60); p.expect("Password: "); p.sendline(PW); p.expect("independent"); p.expect(pexpect.EOF)
+sh4(["set", "demo/development", "LOCAL_ONLY"], stdin="x\n")
+check("LOCAL_ONLY" in sh4(["ls", "demo"]).stdout and "following" not in sh4(["status"]).stdout, "after pit follow --off the vault takes changes again")
+shutdown(HOME4); shutil.rmtree(HOME4, ignore_errors=True)
 
 # 22. destroy
 p = spawn(["emergency", "destroy"]); p.expect(r"Type (DESTROY [0-9a-f]+)"); phrase = p.match.group(1); p.sendline(phrase); p.expect("vault is gone"); p.expect(pexpect.EOF)

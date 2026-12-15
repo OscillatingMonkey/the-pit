@@ -14,8 +14,15 @@ another project, read [docs/for-machines.md](docs/for-machines.md) instead.
 | `src/agent.rs` | the agent process: socket server, sessions, unlock, the approval gate |
 | `src/ops.rs` | every operation, and `needs_approval` — the policy table |
 | `src/protocol.rs` | client ↔ agent JSON-lines protocol |
-| `src/rail/` | integration adapters: fly, vercel, github, local (dotenv/files), command |
+| `src/rail/` | integration adapters: fly, vercel, github, local (dotenv/files), command, aws, cloudflare, netlify, railway, render, supabase, kubernetes (ADR-0003) |
 | `src/backup.rs`, `src/s3.rs` | snapshots, bundles, backup targets |
+| `src/share.rs` | sharing one secret with another vault |
+| `src/versions.rs` | a secret's earlier values and a connection's earlier tokens: list, roll back, pick (ADR-0001, ADR-0002) |
+| `src/rotation.rs`, `src/drift.rs`, `src/cli/upkeep.rs` | rotation periods, `pit due`/`pit rotate`, inventory fields; what changed since the last push (ADR-0004–0006) |
+| `src/deploy.rs`, `src/team.rs` | deploy keys and channel bundles, `pit run --bundle`; team channels (ADR-0009, ADR-0010) |
+| `src/follow.rs` | a second machine following a vault through its backups, read-only (ADR-0008) |
+| `src/rekey.rs` | replacing the vault key and re-encrypting everything (ADR-0011) |
+| `src/transport.rs`, `src/win.rs` | client ↔ agent transport (Unix socket / Windows named pipe) and Win32 helpers (ADR-0014) |
 | `src/importer.rs` | importing a folder laid out `project/environment/*.env` |
 | `src/scan.rs` | reading .env/JSON/YAML files for `pit import env`, and `pit scan`'s read-only detectors |
 | `src/cli.rs`, `src/console.rs`, `src/mcp.rs` | the three front ends |
@@ -42,7 +49,7 @@ another project, read [docs/for-machines.md](docs/for-machines.md) instead.
 
 ```sh
 cargo test                         # unit tests (crypto, shamir, totp, codes, importer, password policy)
-cargo build && python tests/e2e.py # end-to-end against a throwaway PIT_HOME (needs pexpect)
+cargo build --release --features e2e && PIT_BIN=target/release/pit python tests/e2e.py # end-to-end against a throwaway PIT_HOME (needs pexpect; e2e build keeps keychain items there too, ADR-0013)
 scripts/gen-commands-doc           # after changing the CLI
 ```
 

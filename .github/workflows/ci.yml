@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  # The release workflow runs these same jobs before it publishes anything (ADR-0012).
+  workflow_call:
 
 permissions:
   contents: read
@@ -11,7 +13,7 @@ permissions:
 jobs:
   macos:
     name: macOS — lint, unit and end-to-end tests
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -22,9 +24,12 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - run: cargo fmt --check
       - run: cargo clippy --locked --release --all-targets -- -D warnings
+      - name: Clippy, e2e build (test keychain and stand-in hooks, ADR-0013)
+        run: cargo clippy --locked --release --all-targets --features e2e -- -D warnings
       - name: Unit tests and crypto test vectors
         run: cargo test --locked --release
-      - run: cargo build --locked --release
+      - name: e2e build (never shipped; keychain items stay in the throwaway PIT_HOME)
+        run: cargo build --locked --release --features e2e
       - name: End-to-end tests (throwaway vault)
         run: |
           python3 -m venv .venv
@@ -42,3 +47,30 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - run: cargo build --locked --release
       - run: cargo test --locked --release
+      - name: Every use of a cryptographic crate is in docs/crypto-migration.md
+        run: scripts/crypto-inventory
+
+  windows:
+    name: Windows — lint, unit tests and smoke test
+    runs-on: windows-latest
+    steps:
+      # Keep files byte-for-byte as committed (test vectors, fixtures).
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - run: cargo clippy --locked --release --all-targets -- -D warnings
+      - name: Clippy, e2e build (test keychain and stand-in hooks, ADR-0013)
+        run: cargo clippy --locked --release --all-targets --features e2e -- -D warnings
+      - name: Unit tests and crypto test vectors
+        run: cargo test --locked --release
+      - name: e2e build (never shipped; keychain items stay in the throwaway PIT_HOME)
+        run: cargo build --locked --release --features e2e
+      - name: Smoke test (throwaway vault, named pipe, pit run; ADR-0014)
+        env:
+          PIT_BIN: target/release/pit.exe
+        run: python tests/windows_smoke.py

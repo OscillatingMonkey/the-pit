@@ -1,13 +1,11 @@
 //! The agent: the only process that ever holds the vault key.
 //!
-//! It listens on a Unix socket in a 0700 directory, accepts connections only
-//! from its own uid, keeps an unlocked session for a bounded time, and asks a
+//! It listens on a Unix socket in a 0700 directory (Windows: a named pipe only
+//! this user can open, ADR-0014), accepts connections only from its own user, keeps an unlocked session for a bounded time, and asks a
 //! human for approval before anything sensitive.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -19,6 +17,7 @@ use zeroize::Zeroize;
 use crate::error::{Error, Result};
 use crate::model::{now, Library};
 use crate::protocol::{Auth, Request, Response};
+use crate::transport::{self, Stream};
 use crate::vault::{self, Header, Keys, Unlocker};
 use crate::{audit, crypto, harden, ops, paths, presence, totp};
 
@@ -220,12 +219,16 @@ pub fn run(foreground: bool) -> Result<()> {
     paths::check_home_permissions()?;
     paths::ensure_layout()?;
     let sock = paths::socket_path();
-    if UnixStream::connect(&sock).is_ok() {
+    if transport::in_use(&sock) {
         return Err(Error::Exists("an agent is already running".into()));
     }
-    let _ = std::fs::remove_file(&sock);
-    let listener = UnixListener::bind(&sock)?;
-    std::fs::set_permissions(&sock, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    let listener = transport::Listener::bind(&sock)?;
+    // ADR-0014: started in the background (a logon task), leave the console window so it
+    // closes; `pit agent --foreground` keeps it to print.
+    #[cfg(windows)]
+    if !foreground {
+        unsafe { windows_sys::Win32::System::Console::FreeConsole() };
+    }
     if foreground {
         eprintln!("the pit agent listening on {}", sock.display());
     }
@@ -251,23 +254,22 @@ pub fn run(foreground: bool) -> Result<()> {
             }
             g.pending
                 .retain(|_, p| p.created.elapsed() < Duration::from_secs(300));
-            if !paths::socket_path().exists() {
+            if !transport::present(&paths::socket_path()) {
                 std::process::exit(0);
             }
         });
     }
 
     std::thread::spawn(backup_watch);
+    {
+        let st = state.clone();
+        std::thread::spawn(move || follow_watch(st));
+    }
 
-    let me = unsafe { libc::getuid() };
-    for conn in listener.incoming() {
-        let Ok(stream) = conn else { continue };
-        let Some((uid, pid)) = harden::peer(stream.as_raw_fd()) else {
+    loop {
+        let Ok((stream, pid)) = listener.accept() else {
             continue;
         };
-        if uid != me {
-            continue;
-        }
         if ACTIVE.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
             ACTIVE.fetch_sub(1, Ordering::SeqCst);
             continue;
@@ -278,7 +280,6 @@ pub fn run(foreground: bool) -> Result<()> {
             ACTIVE.fetch_sub(1, Ordering::SeqCst);
         });
     }
-    Ok(())
 }
 
 /// Connections served at once; more are closed until one finishes.
@@ -288,7 +289,7 @@ static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 /// Largest request accepted on the socket (file secrets and bundles included).
 const MAX_REQUEST: u64 = 64 * 1024 * 1024;
 
-fn serve(stream: UnixStream, state: Shared, pid: i32) -> Result<()> {
+fn serve(stream: Stream, state: Shared, pid: i32) -> Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     let mut reader = BufReader::new(stream.try_clone()?).take(MAX_REQUEST);
     let mut line = String::new();
@@ -313,10 +314,11 @@ fn serve(stream: UnixStream, state: Shared, pid: i32) -> Result<()> {
             let shutdown = req.op == "shutdown";
             let r = Response::from_result(handle(&state, &caller, req));
             if shutdown {
-                let _ = std::fs::remove_file(paths::socket_path());
+                transport::remove(&paths::socket_path());
                 let mut s = stream;
                 let _ = s.write_all(&serde_json::to_vec(&r).unwrap_or_default());
                 let _ = s.write_all(b"\n");
+                let _ = s.flush();
                 std::process::exit(0);
             }
             r
@@ -328,6 +330,7 @@ fn serve(stream: UnixStream, state: Shared, pid: i32) -> Result<()> {
     let mut s = stream;
     s.write_all(&out)?;
     out.zeroize();
+    s.flush()?;
     Ok(())
 }
 
@@ -339,7 +342,7 @@ fn describe_peer(pid: i32, client: &str) -> String {
     } else {
         String::new()
     };
-    let short = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
+    let short = |p: &str| p.rsplit(['/', '\\']).next().unwrap_or(p).to_string();
     if parent.is_empty() {
         format!("{} ({})", client, short(&exe))
     } else {
@@ -352,7 +355,18 @@ fn describe_peer(pid: i32, client: &str) -> String {
 /// ran the command. A different tab or app has to be approved on its own.
 fn origin(pid: i32) -> Option<Origin> {
     const SHELLS: &[&str] = &[
-        "sh", "bash", "zsh", "fish", "dash", "ksh", "tcsh", "csh", "nu",
+        "sh",
+        "bash",
+        "zsh",
+        "fish",
+        "dash",
+        "ksh",
+        "tcsh",
+        "csh",
+        "nu",
+        "cmd",
+        "powershell",
+        "pwsh",
     ];
     let mut p = harden::parent_pid(pid);
     for _ in 0..16 {
@@ -361,10 +375,11 @@ fn origin(pid: i32) -> Option<Origin> {
         }
         let path = harden::process_path(p);
         let name = path
-            .rsplit('/')
+            .rsplit(['/', '\\'])
             .next()
             .unwrap_or("")
             .trim_start_matches('-');
+        let name = name.strip_suffix(".exe").unwrap_or(name);
         if !SHELLS.contains(&name) {
             return harden::start_time(p).map(|t| (p, t));
         }
@@ -386,6 +401,7 @@ const OPEN_OPS: &[&str] = &[
     "lock",
     "shutdown",
     "approvals",
+    "follow.apply",
 ];
 
 /// What shell and console completion may ask for: names, never values.
@@ -430,6 +446,7 @@ fn handle(state: &Shared, caller: &Caller, req: Request) -> Result<Value> {
         "status" => status(state),
         "init" => init(state, caller, &req),
         "unlock" => unlock(state, caller, &req),
+        "follow.apply" => follow_apply(state, caller, &req),
         "lock" | "shutdown" => {
             let mut g = state.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(s) = g.session.take() {
@@ -482,6 +499,7 @@ fn handle(state: &Shared, caller: &Caller, req: Request) -> Result<Value> {
             Ok(json!({"approved": ticket}))
         }
         _ => {
+            ops::read_only(&req)?;
             if let Some(reason) = ops::needs_approval(state, caller, &req)? {
                 gate(state, caller, &req, &reason, false)?;
             }
@@ -513,6 +531,9 @@ fn status(state: &Shared) -> Result<Value> {
         v["vault_id"] = json!(h.vault_id);
         v["quick_unlock"] = json!(h.has("device"));
     }
+    if let Some(f) = crate::follow::load() {
+        v["following"] = json!({"target": f.label, "generation": f.generation, "updated": f.updated, "checked": f.checked, "error": f.error});
+    }
     if let Some(s) = g.session.as_ref().filter(|s| !s.expired()) {
         let now = Instant::now();
         v["unlocked"] = json!(true);
@@ -527,6 +548,7 @@ fn status(state: &Shared) -> Result<Value> {
             .unwrap_or(0));
         v["mfa"] = json!({"touch_id": s.lib.mfa.touch_id, "totp": s.lib.mfa.totp_secret.is_some()});
         v["projects"] = json!(s.lib.projects.len());
+        v["due"] = crate::rotation::counts(&s.lib, crate::model::now());
     }
     Ok(v)
 }
@@ -573,6 +595,7 @@ fn init(state: &Shared, caller: &Caller, req: &Request) -> Result<Value> {
         projects: Default::default(),
         connections: Default::default(),
         contacts: Default::default(),
+        fingerprint_key: None,
         mfa: crate::model::Mfa {
             touch_id,
             totp_secret: None,
@@ -580,6 +603,8 @@ fn init(state: &Shared, caller: &Caller, req: &Request) -> Result<Value> {
         },
         last_password_unlock: now(),
         log_seq: 0,
+        bundle_seq: 0,
+        deploy_ids: Default::default(),
     };
     let (mut header, keys, rk, generation) = vault::create(password.as_bytes(), &lib)?;
     if quick {
@@ -640,16 +665,7 @@ fn unlock(state: &Shared, caller: &Caller, req: &Request) -> Result<Value> {
         "recovery" => {
             let code = arg_str(req, "code")
                 .ok_or_else(|| Error::Invalid("recovery code required".into()))?;
-            let rk = if code.trim_start().to_uppercase().starts_with("PIT-S-") {
-                let shares: Vec<Vec<u8>> = code
-                    .split([',', '\n'])
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|s| crate::codes::decode("S", s).map(|z| z.to_vec()))
-                    .collect::<Result<_>>()?;
-                crate::shamir::combine(&shares)?
-            } else {
-                crate::codes::decode("R", code)?
-            };
+            let rk = recovery_key(code)?;
             header.unwrap(Unlocker::Recovery(&rk))
         }
         "touchid" => {
@@ -670,8 +686,10 @@ fn unlock(state: &Shared, caller: &Caller, req: &Request) -> Result<Value> {
             return Err(e);
         }
     };
-    let keys = Keys::from(vmk);
+    let mut keys = Keys::from(vmk);
     let (mut lib, generation) = vault::load_library(&header, &keys)?;
+    keys.adopt(&lib)?;
+    vault::record_generation(&header, generation);
 
     match method {
         "touchid" => {
@@ -716,12 +734,28 @@ fn unlock(state: &Shared, caller: &Caller, req: &Request) -> Result<Value> {
         .as_secs();
     let recovery = method == "recovery";
     state.lock().unwrap_or_else(|p| p.into_inner()).session = Some(session);
+    FOLLOW_NOW.store(true, Ordering::SeqCst);
     Ok(json!({"unlocked": true, "expires_in": expires_in, "must_reset_password": recovery}))
+}
+
+/// The recovery key from a recovery code (`PIT-R-…`) or from shares
+/// (`PIT-S-…`, separated by commas or new lines).
+pub fn recovery_key(code: &str) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+    if code.trim_start().to_uppercase().starts_with("PIT-S-") {
+        let shares: Vec<Vec<u8>> = code
+            .split([',', '\n'])
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| crate::codes::decode("S", s).map(|z| z.to_vec()))
+            .collect::<Result<_>>()?;
+        crate::shamir::combine(&shares)
+    } else {
+        crate::codes::decode("R", code)
+    }
 }
 
 /// The second factor after a password: Touch ID if enabled, else (or if Touch
 /// ID is cancelled) an authenticator code.
-fn second_factor(lib: &mut Library, auth: Option<&Auth>) -> Result<()> {
+pub fn second_factor(lib: &mut Library, auth: Option<&Auth>) -> Result<()> {
     if let (Some(code), Some(secret)) = (
         auth.and_then(|a| a.totp.as_deref()),
         lib.mfa.totp_secret.as_ref(),
@@ -988,4 +1022,115 @@ fn backup_watch() {
             failures += 1;
         }
     }
+}
+
+/// Set at unlock so a following vault checks its target straight away.
+static FOLLOW_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// ADR-0008: a following vault checks its target when the agent starts, after
+/// each unlock and every `follow_interval_secs`. As with backups, a separate
+/// `pit follow --now` process reads the target and hands any newer snapshot
+/// back through `follow.apply`, so ssh and rclone never run inside the agent.
+fn follow_watch(state: Shared) {
+    let mut last: Option<Instant> = None;
+    loop {
+        std::thread::sleep(Duration::from_secs(5));
+        let Some(f) = crate::follow::load() else {
+            continue;
+        };
+        let interval = state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .session
+            .as_ref()
+            .map(|s| s.lib.settings.follow_interval_secs)
+            .unwrap_or(f.interval_secs)
+            .clamp(60, 86400);
+        let unlocked_now = FOLLOW_NOW.swap(false, Ordering::SeqCst);
+        if !unlocked_now && last.is_some_and(|t| t.elapsed() < Duration::from_secs(interval)) {
+            continue;
+        }
+        last = Some(Instant::now());
+        let _ = std::process::Command::new(paths::self_exe())
+            .args(["follow", "--now", "--quiet"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+}
+
+/// Record a check of the followed target and apply the snapshot it found, if
+/// its library generation is newer than the one applied last (ADR-0008).
+fn follow_apply(state: &Shared, caller: &Caller, req: &Request) -> Result<Value> {
+    if caller.client == "mcp" {
+        return Err(Error::Refused(
+            "`follow.apply` is not available to AI clients".into(),
+        ));
+    }
+    let mut f = crate::follow::load().ok_or_else(|| {
+        Error::NotFound("this vault is not following anything — `pit follow TARGET`".into())
+    })?;
+    f.checked = now();
+    f.error = arg_str(req, "error").map(String::from);
+    let mut g = state.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(s) = g.session.as_ref() {
+        f.interval_secs = s.lib.settings.follow_interval_secs;
+    }
+    let mut applied = false;
+    if let Some(b64) = arg_str(req, "snapshot_b64") {
+        let snap = crate::backup::inspect_snapshot(&crypto::b64d(b64)?)?;
+        if snap.vault_id != f.vault_id {
+            crate::follow::save(&f)?;
+            return Err(Error::Refused(
+                "that snapshot is of a different vault; not applied".into(),
+            ));
+        }
+        let lib_bytes = snap.file("vault/library.sealed")?;
+        let generation = vault::generation_of(&lib_bytes);
+        if generation < f.generation {
+            crate::follow::save(&f)?;
+            return Err(Error::Refused(format!(
+                "that snapshot holds generation {generation}, older than generation {} already applied; not applied",
+                f.generation
+            )));
+        }
+        if generation > f.generation {
+            crate::backup::install_snapshot(&snap)?;
+            // The session stays open on the new library if its keys still open it.
+            let reopened = match g.session.as_ref() {
+                Some(s) => vault::open_library_bytes(&snap.vault_id, &s.keys, &lib_bytes)
+                    .ok()
+                    .zip(Header::load().ok()),
+                None => None,
+            };
+            match reopened {
+                Some(((lib, _), header)) => {
+                    let s = g.session.as_mut().expect("checked above");
+                    vault::record_generation(&header, generation);
+                    s.header = header;
+                    s.lib = lib;
+                    s.generation = generation;
+                    s.audit(
+                        "follow.apply",
+                        "agent",
+                        json!({"target": f.label, "generation": generation}),
+                    );
+                }
+                None => {
+                    if let Some(s) = g.session.take() {
+                        s.audit("lock", "agent", json!({"reason": "follow: keys changed"}));
+                    }
+                }
+            }
+            f.generation = generation;
+            f.snapshot = arg_str(req, "name").unwrap_or_default().to_string();
+            f.updated = now();
+            applied = true;
+        }
+    }
+    crate::follow::save(&f)?;
+    Ok(
+        json!({"applied": applied, "generation": f.generation, "target": f.label, "unlocked": g.session.is_some()}),
+    )
 }
