@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Prune regenerable build output in this checkout: artifacts the current toolchains no longer use
-# and anything older than 14 days. Never touches sources, lockfiles, ~/.the-pit or any vault.
+# anything older than 14 days, then the oldest until target/ is under 5 GB. Never touches sources, lockfiles, ~/.the-pit or any vault.
 #   scripts/prune [--dry-run]       run once
 #   scripts/prune --install         run it weekly (launchd on macOS, a systemd user timer on Linux)
 set -euo pipefail
@@ -38,15 +38,18 @@ fi
 DRY=""; [ "${1:-}" = "--dry-run" ] && DRY="--dry-run"
 mkdir "$ROOT/.prune.lock" 2>/dev/null || { echo "prune: busy, skipping"; exit 0; }
 trap 'rmdir "$ROOT/.prune.lock"' EXIT
-# A build or test run in progress holds files in target/: leave it alone.
-if pgrep -f "cargo (build|test|clippy|check)" >/dev/null 2>&1 && pgrep -f "$ROOT" >/dev/null 2>&1; then
-  echo "prune: a cargo build is running, skipping"; exit 0
-fi
+# A build or test run in progress in this checkout holds files in target/: leave it alone.
+# Only cargo/rustc processes whose working folder is inside this checkout count.
+for pid in $(pgrep -x cargo 2>/dev/null; pgrep -x rustc 2>/dev/null); do
+  cwd=$(lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p')
+  case "$cwd" in "$ROOT"|"$ROOT"/*) echo "prune: a cargo build is running here, skipping"; exit 0 ;; esac
+done
 command -v cargo-sweep >/dev/null || { echo "prune: cargo-sweep missing (cargo install cargo-sweep)"; exit 1; }
 [ -d "$ROOT/target" ] || { echo "prune: no target/, nothing to do"; exit 0; }
 before=$(du -sh "$ROOT/target" 2>/dev/null | cut -f1)
 cargo sweep $DRY --installed "$ROOT"
 cargo sweep $DRY --time 14 "$ROOT"
+cargo sweep $DRY --maxsize 5GB "$ROOT"
 after=$(du -sh "$ROOT/target" 2>/dev/null | cut -f1)
 line="$(date '+%F %T') prune target/: $before -> $after ${DRY}"
 echo "$line"
