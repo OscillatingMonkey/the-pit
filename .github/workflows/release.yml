@@ -103,8 +103,14 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
       - uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
+        if: runner.os != 'Windows'
         with:
           tool: cargo-cyclonedx
+      # The install action unpacks with `unzip`, which the Windows image lacks: build it there.
+      - name: Install cargo-cyclonedx (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: cargo install cargo-cyclonedx --locked --version 0.5.9
       - name: Build
         shell: bash
         run: |
