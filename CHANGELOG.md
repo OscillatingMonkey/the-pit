@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Windows (x86_64): `pit` runs on Windows 10 and 11. The agent listens on a named pipe only you
+  can open, the vault folder and its files get owner-only access lists, the OS keyring is Windows
+  Credential Manager, and `pit service install` registers a scheduled task that starts the agent
+  at login. `pit run` passes on the program's exit code. There is no Touch ID or quick unlock on
+  Windows; `pit reveal --copy` and shell completion are not there yet. Releases include
+  `pit-<version>-windows-x86_64.zip`, with the same signed provenance as the other downloads
+  (ADR-0014).
 - Tests no longer touch your login Keychain: the end-to-end suite runs on an `e2e` build
   (`cargo build --release --features e2e`) that keeps keychain items inside the throwaway vault,
   so running it on a Mac never asks for your password. Release builds are checked not to be e2e
