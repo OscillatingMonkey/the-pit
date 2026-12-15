@@ -574,12 +574,22 @@ Options:
           Where it pushes: fly, vercel, github, dotenv, files or command
 
           Possible values:
-          - fly:     Fly.io app secrets (staged; they apply on the next deploy)
-          - vercel:  Vercel project environment variables
-          - github:  GitHub Actions secrets (repository or environment)
-          - dotenv:  a .env file on this machine, written owner-only
-          - files:   each secret as its own file in a folder (keys, certificates, JSON credentials)
-          - command: pipe the secrets to a program on stdin (anything without a native adapter)
+          - fly:         Fly.io app secrets (staged; they apply on the next deploy)
+          - vercel:      Vercel project environment variables
+          - github:      GitHub Actions secrets (repository or environment)
+          - aws-secrets: AWS Secrets Manager (one JSON secret for the channel, or one secret per
+            key)
+          - aws-ssm:     AWS Systems Manager Parameter Store (SecureString parameters)
+          - cloudflare:  Cloudflare Workers secrets
+          - netlify:     Netlify site environment variables
+          - railway:     Railway service variables (or an environment's shared variables)
+          - render:      Render service environment variables
+          - supabase:    Supabase Edge Function secrets
+          - kubernetes:  a Kubernetes Secret, applied with kubectl
+          - dotenv:      a .env file on this machine, written owner-only
+          - files:       each secret as its own file in a folder (keys, certificates, JSON
+            credentials)
+          - command:     pipe the secrets to a program on stdin (anything without a native adapter)
 
       --set <SETS>
           key=value (repeatable). Values may reference channel secrets as {NAME}
@@ -588,7 +598,8 @@ Options:
           Which secrets: *, tag:<t>, NAME, "NAME as ALIAS", global:NAME, !NAME (repeatable)
 
       --connection <CONNECTION>
-          The connection whose access it uses (default: the one named after its kind)
+          The connection whose access it uses (default: the one named after its kind; `aws` for
+          aws-secrets and aws-ssm)
 
   -d, --description <DESCRIPTION>
           What it is for (shown in listings and to AI assistants)
@@ -616,12 +627,22 @@ Options:
           Where it pushes: fly, vercel, github, dotenv, files or command
 
           Possible values:
-          - fly:     Fly.io app secrets (staged; they apply on the next deploy)
-          - vercel:  Vercel project environment variables
-          - github:  GitHub Actions secrets (repository or environment)
-          - dotenv:  a .env file on this machine, written owner-only
-          - files:   each secret as its own file in a folder (keys, certificates, JSON credentials)
-          - command: pipe the secrets to a program on stdin (anything without a native adapter)
+          - fly:         Fly.io app secrets (staged; they apply on the next deploy)
+          - vercel:      Vercel project environment variables
+          - github:      GitHub Actions secrets (repository or environment)
+          - aws-secrets: AWS Secrets Manager (one JSON secret for the channel, or one secret per
+            key)
+          - aws-ssm:     AWS Systems Manager Parameter Store (SecureString parameters)
+          - cloudflare:  Cloudflare Workers secrets
+          - netlify:     Netlify site environment variables
+          - railway:     Railway service variables (or an environment's shared variables)
+          - render:      Render service environment variables
+          - supabase:    Supabase Edge Function secrets
+          - kubernetes:  a Kubernetes Secret, applied with kubectl
+          - dotenv:      a .env file on this machine, written owner-only
+          - files:       each secret as its own file in a folder (keys, certificates, JSON
+            credentials)
+          - command:     pipe the secrets to a program on stdin (anything without a native adapter)
 
       --set <SETS>
           key=value (repeatable). Values may reference channel secrets as {NAME}
@@ -630,7 +651,8 @@ Options:
           Which secrets: *, tag:<t>, NAME, "NAME as ALIAS", global:NAME, !NAME (repeatable)
 
       --connection <CONNECTION>
-          The connection whose access it uses (default: the one named after its kind)
+          The connection whose access it uses (default: the one named after its kind; `aws` for
+          aws-secrets and aws-ssm)
 
   -d, --description <DESCRIPTION>
           What it is for (shown in listings and to AI assistants)
@@ -688,19 +710,31 @@ Usage: pit connect [OPTIONS] [KIND]
 
 Arguments:
   [KIND]
-          vercel | github | fly
+          vercel | github | fly | aws | cloudflare | netlify | railway | render | supabase |
+          kubernetes
 
           Possible values:
-          - vercel: Vercel, with a token
-          - github: GitHub, with a token or the gh CLI
-          - fly:    Fly.io, with a token or flyctl
+          - vercel:     Vercel, with a token
+          - github:     GitHub, with a token or the gh CLI
+          - fly:        Fly.io, with a token or flyctl
+          - aws:        AWS Secrets Manager and Parameter Store, with an access key or the aws CLI
+          - cloudflare: Cloudflare Workers, with an API token
+          - netlify:    Netlify, with a personal access token
+          - railway:    Railway, with an account token
+          - render:     Render, with an API key
+          - supabase:   Supabase, with an access token
+          - kubernetes: Kubernetes, with kubectl's configuration
 
 Options:
       --name <NAME>
           A name for this connection (default: its kind)
 
       --use-cli
-          Borrow the vendor CLI's own sign-in instead of storing a token (github, fly)
+          Borrow the vendor CLI's own sign-in instead of storing a token (github, fly, aws,
+          kubernetes)
+
+      --profile <PROFILE>
+          With --use-cli for aws: the AWS CLI profile to borrow (default: its default profile)
 
       --team <TEAM>
           Vercel team id the token belongs to

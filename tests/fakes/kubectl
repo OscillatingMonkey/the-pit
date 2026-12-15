@@ -1,0 +1,25 @@
+#!/usr/bin/env python3
+"""Stand-in for kubectl in tests: logs argv to $FAKE_KUBE/argv.log, keeps the applied Secret in
+$FAKE_KUBE/secret.json, and answers `get secret` and `config current-context`."""
+import json, os, sys
+d = os.environ["FAKE_KUBE"]; args = sys.argv[1:]
+open(os.path.join(d, "argv.log"), "a").write(json.dumps(args) + "\n")
+if "--context" in args:
+    i = args.index("--context"); del args[i:i + 2]
+store = os.path.join(d, "secret.json")
+if args[:2] == ["config", "current-context"]:
+    print("fake-cluster")
+elif args[:1] == ["apply"]:
+    data = sys.stdin.read()
+    open(os.path.join(d, "stdin.log"), "a").write(data + "\n")
+    m = json.loads(data)
+    assert m["kind"] == "Secret" and "-f" in args and args[args.index("-f") + 1] == "-"
+    json.dump(m, open(store, "w"))
+    print("secret/%s serverside-applied" % m["metadata"]["name"])
+elif args[:2] == ["get", "secret"]:
+    if not os.path.exists(store):
+        sys.stderr.write('Error from server (NotFound): secrets "%s" not found\n' % args[2]); sys.exit(1)
+    assert any(a.startswith("go-template=") for a in args), "only keys may be read"
+    for k in json.load(open(store))["data"]: print(k)
+else:
+    sys.exit(1)

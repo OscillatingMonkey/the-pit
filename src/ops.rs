@@ -1436,7 +1436,7 @@ fn conn_add(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value> {
             }
         }
         "cli" => {
-            let t = rail::cli_token(&kind)?;
+            let t = rail::cli_token(&kind, &config)?;
             rail::verify_connection(&kind, t.as_deref().map(|x| x.as_str()), &config)?
         }
         _ => return invalid("mode must be token or cli"),
@@ -1473,7 +1473,7 @@ fn conn_add(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value> {
 
 fn conn_token(s: &Session, conn: &Connection) -> Result<Option<Zeroizing<String>>> {
     match conn.mode.as_str() {
-        "cli" => rail::cli_token(&conn.kind),
+        "cli" => rail::cli_token(&conn.kind, &conn.config),
         _ => match &conn.token {
             Some(st) => {
                 let v = values::open_stored(&s.keys, &format!("connection:{}", conn.name), st)?;
@@ -1555,21 +1555,26 @@ fn prepare(s: &Session, project: &str, channel: &str, d: &Destination) -> Result
             }
         }
         if token.is_none() {
-            let name = d.connection.clone().unwrap_or_else(|| d.kind.clone());
+            let ck = rail::connection_kind(&d.kind);
+            let name = d.connection.clone().unwrap_or_else(|| ck.to_string());
             match s.lib.connections.get(&name) {
                 Some(conn) => {
                     token = conn_token(s, conn)?;
                     conn_mode = conn.mode.clone();
                     conn_name = name;
                 }
-                None if d.kind == "fly" => {
+                None if rail::cli_fallback(&d.kind) => {
                     conn_mode = "cli".into();
-                    conn_name = "flyctl session".into();
+                    conn_name = if d.kind == "fly" {
+                        "flyctl session".into()
+                    } else {
+                        "kubectl config".into()
+                    };
                 }
                 None => {
                     return Err(Error::Invalid(format!(
-                        "destination {} needs a {} connection — run `pit connect {}`",
-                        d.name, d.kind, d.kind
+                        "destination {} needs a {ck} connection — run `pit connect {ck}`",
+                        d.name
                     )))
                 }
             }

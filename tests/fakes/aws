@@ -1,0 +1,4 @@
+#!/bin/bash
+# Stand-in for the aws CLI in tests: only `aws configure export-credentials --format process`.
+[ "$1 $2" = "configure export-credentials" ] || exit 1
+echo '{"Version": 1, "AccessKeyId": "AKIAFAKEFAKEFAKE0001", "SecretAccessKey": "fake/aws+secret", "SessionToken": "fake-session"}'

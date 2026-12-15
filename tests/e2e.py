@@ -655,6 +655,118 @@ p.send("reveal demo/development/\t"); p.expect("feature-x"); p.sendcontrol("u")
 p.sendline("exit"); p.expect(pexpect.EOF)
 check(True, "the console shows hints as you type and completes nested channels")
 
+# 21j. more destinations (ADR-0003): kubernetes through a stand-in kubectl; the API rails
+# (AWS, Cloudflare, Netlify, Railway, Render, Supabase) against a stand-in server.
+FAKES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fakes")
+FAKE_KUBE = os.path.join(OUT, "kube"); os.makedirs(FAKE_KUBE)
+real_path = env["PATH"]
+def restart_agent(binary, **extra):
+    sh(["lock"]); stop_agent()
+    for k in ("PIT_TEST_API_BASE",): env.pop(k, None)
+    env.update(extra)
+    p = pexpect.spawn(binary, ["unlock"], env=env, encoding="utf-8", timeout=60); p.expect("Password: "); p.sendline(PW); p.expect(pexpect.EOF)
+restart_agent(PIT, PATH=FAKES + ":" + real_path, FAKE_KUBE=FAKE_KUBE)
+sh(["channel", "add", "demo/rails"])
+RV = "rail-value-77"
+sh(["set", "demo/rails", "RAIL_TOKEN"], stdin=RV + "\n")
+with open(os.path.join(OUT, "rail.bin"), "wb") as f: f.write(b"\x00\xffrail-bin")
+sh(["set", "demo/rails", "RAIL_FILE", "--file", os.path.join(OUT, "rail.bin")])
+out = approved(["connect", "kubernetes", "--use-cli"])
+check("context fake-cluster" in out, "pit connect kubernetes borrows kubectl's current context")
+approved(["dest", "add", "demo/rails", "k8s", "--kind", "kubernetes", "--set", "namespace=web", "--set", "name=app-secrets", "--select", "RAIL_TOKEN", "--select", "RAIL_FILE"])
+r = sh(["diff", "demo/rails"])
+check("not pushed yet: RAIL_TOKEN" in r.stdout, "kubernetes diff: a missing Secret has no keys")
+r = sh(["push", "demo/rails", "k8s", "-y"])
+check("kubernetes:web/app-secrets" in r.stderr + r.stdout, "push to kubernetes reports the address")
+man = json.loads(open(os.path.join(FAKE_KUBE, "stdin.log")).read().strip().splitlines()[-1])
+check(man["metadata"] == {"name": "app-secrets", "namespace": "web"} and base64.b64decode(man["data"]["RAIL_TOKEN"]) == RV.encode()
+      and base64.b64decode(man["data"]["RAIL_FILE"]) == b"\x00\xffrail-bin", "kubectl reads the Secret manifest on stdin; file secrets go byte-exact")
+argv = open(os.path.join(FAKE_KUBE, "argv.log")).read()
+check(RV not in argv and base64.b64encode(RV.encode()).decode() not in argv and "--server-side" in argv, "no value reaches kubectl's argv; apply is server-side")
+r = sh(["diff", "demo/rails"])
+check(re.search(r"k8s[\s\S]*in both: 2", r.stdout) is not None, "kubernetes diff reads the Secret's keys only")
+approved(["dest", "edit", "demo/rails", "k8s", "--set", "namespace=Not_Valid"])
+r = sh(["push", "demo/rails", "k8s", "-y"], ok=False)
+check("namespace `Not_Valid` is not valid" in r.stdout + r.stderr, "kubernetes settings are checked before kubectl runs")
+sh(["dest", "rm", "demo/rails", "k8s"])
+
+# The API rails need a debug build: only debug builds honour PIT_TEST_API_BASE.
+DEBUG_BIN = os.environ.get("PIT_DEBUG_BIN") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "target", "debug", "pit")
+if not os.path.exists(DEBUG_BIN):
+    print("SKIP API rails (aws, cloudflare, netlify, railway, render, supabase): no debug build at", DEBUG_BIN, "- run `cargo build`")
+else:
+    port_file = os.path.join(OUT, "api.port"); api_log = os.path.join(OUT, "api.log")
+    srv = subprocess.Popen([sys.executable, "-I", os.path.join(FAKES, "api_server.py"), port_file, api_log])
+    for _ in range(50):
+        if os.path.exists(port_file) and open(port_file).read(): break
+        time.sleep(0.1)
+    restart_agent(DEBUG_BIN, PATH=FAKES + ":" + real_path, PIT_TEST_API_BASE="http://127.0.0.1:" + open(port_file).read())
+    def reqs():
+        return [json.loads(l) for l in open(api_log)] if os.path.exists(api_log) else []
+    def connect_token(kind, token, name=None):
+        p = spawn(["connect", kind] + (["--name", name] if name else []))
+        p.expect("Token: "); p.sendline(token)
+        if p.expect(["Password: ", pexpect.EOF]) == 0: p.sendline(PW); p.expect(pexpect.EOF)
+        p.close(); return p.exitstatus, p.before
+    code, out = connect_token("cloudflare", "wrong-token")
+    check(code != 0 and "401" in out, "a token the service refuses is not stored")
+    for kind, who in [("cloudflare", "API token (active)"), ("netlify", "me@example.test"), ("railway", "me@example.test"), ("render", "My Team"), ("supabase", "1 project")]:
+        code, out = connect_token(kind, "fake-api-token")
+        check(code == 0 and who in out, f"pit connect {kind} checks the token with the service")
+    code, out = connect_token("aws", "AKIAFAKEFAKEFAKE0001:fake/aws+secret")
+    check(code == 0 and "arn:aws:iam::123456789012:user/pit" in out, "pit connect aws: access key checked with STS (signature verified by the stand-in)")
+    out = approved(["connect", "aws", "--use-cli", "--name", "aws-cli"])
+    check("arn:aws:iam::" in out, "pit connect aws --use-cli borrows the aws CLI's credentials")
+    dests = [
+        ("cf", "cloudflare", ["account=acc1", "script=worker"]),
+        ("nl", "netlify", ["site_id=site1", "context=production"]),
+        ("rw", "railway", ["project=p1", "environment=e1", "service=s1"]),
+        ("rd", "render", ["service=srv-1"]),
+        ("sb", "supabase", ["project=ref1"]),
+        ("sm", "aws-secrets", ["region=eu-west-1", "prefix=demo/rails/"]),
+        ("smj", "aws-secrets", ["region=eu-west-1", "secret_id=demo-rails"]),
+        ("ps", "aws-ssm", ["region=eu-west-1", "path=/demo/rails"]),
+    ]
+    for name, kind, sets in dests:
+        approved(["dest", "add", "demo/rails", name, "--kind", kind, "--select", "RAIL_TOKEN"] + sum([["--set", s] for s in sets], []))
+    approved(["dest", "edit", "demo/rails", "ps", "--connection", "aws-cli"])
+    open(api_log, "w").close()
+    r = sh(["push", "demo/rails", "-y"])
+    check(r.stdout.count("1 key(s)") + r.stderr.count("1 key(s)") == len(dests), "push reaches every API destination")
+    log = reqs()
+    def find(method, path_part, target=None):
+        return [q for q in log if q["method"] == method and path_part in q["path"] and (target is None or q["headers"].get("x-amz-target") == target)]
+    check(all(RV not in q["path"] and all(RV not in v for v in q["headers"].values()) for q in log), "no value appears in a URL or a header")
+    cf = find("PUT", "/client/v4/accounts/acc1/workers/scripts/worker/secrets")
+    check(cf and json.loads(cf[0]["body"]) == {"name": "RAIL_TOKEN", "text": RV, "type": "secret_text"}, "cloudflare: PUT secret {name, text, type}")
+    nl = find("POST", "/api/v1/accounts/acct1/env?site_id=site1")
+    check(find("PATCH", "/api/v1/accounts/acct1/env/RAIL_TOKEN?site_id=site1") and nl and json.loads(nl[0]["body"]) == [{"key": "RAIL_TOKEN", "values": [{"context": "production", "value": RV}]}], "netlify: account looked up from the site; a new variable is created")
+    rw = find("POST", "/graphql/v2")
+    check(rw and json.loads(rw[0]["body"])["variables"]["input"] == {"projectId": "p1", "environmentId": "e1", "serviceId": "s1", "variables": {"RAIL_TOKEN": RV}} and "variableCollectionUpsert" in json.loads(rw[0]["body"])["query"], "railway: variableCollectionUpsert with values in GraphQL variables")
+    rd = find("PUT", "/v1/services/srv-1/env-vars/RAIL_TOKEN")
+    check(rd and json.loads(rd[0]["body"]) == {"value": RV}, "render: PUT one variable")
+    sb = find("POST", "/v1/projects/ref1/secrets")
+    check(sb and json.loads(sb[0]["body"]) == [{"name": "RAIL_TOKEN", "value": RV}], "supabase: POST secrets [{name, value}]")
+    check(find("POST", "/", "secretsmanager.PutSecretValue") and json.loads(find("POST", "/", "secretsmanager.CreateSecret")[0]["body"]) == {"Name": "demo/rails/RAIL_TOKEN", "SecretString": RV}, "aws-secrets: a missing secret is created under the prefix")
+    smj = [json.loads(q["body"]) for q in find("POST", "/", "secretsmanager.CreateSecret") if "demo-rails" in q["body"]]
+    check(smj and json.loads(smj[0]["SecretString"]) == {"RAIL_TOKEN": RV}, "aws-secrets: secret_id holds the channel as one JSON object")
+    ps = find("POST", "/", "AmazonSSM.PutParameter")
+    check(ps and json.loads(ps[0]["body"]) == {"Name": "/demo/rails/RAIL_TOKEN", "Value": RV, "Type": "SecureString", "Overwrite": True} and ps[0]["headers"].get("x-amz-security-token") == "fake-session", "aws-ssm: SecureString parameter, signed with the aws CLI's session")
+    open(api_log, "w").close()
+    r = sh(["diff", "demo/rails"])
+    log = reqs()
+    check(re.search(r"cf[\s\S]*in both: 1", r.stdout) and re.search(r"sb[\s\S]*in both: 1", r.stdout) and re.search(r"sm →[\s\S]*in both: 1", r.stdout) and re.search(r"ps[\s\S]*in both: 1", r.stdout), "diff lists names at cloudflare, supabase, aws-secrets and aws-ssm")
+    check(re.search(r"smj[^\n]*\n\s+this kind cannot be listed", r.stdout) and re.search(r"rd[^\n]*\n\s+this kind cannot be listed", r.stdout), "diff does not read a JSON secret or Render's variables (they come with values)")
+    check(not any(t in json.dumps(log) for t in ("GetSecretValue", "GetParameter\"", "WithDecryption")), "diff never asks AWS for a value")
+    approved(["dest", "add", "demo/rails", "bad", "--kind", "aws-secrets", "--set", "region=eu-west-1", "--set", "prefix=a/", "--set", "secret_id=b"])
+    r = sh(["push", "demo/rails", "bad", "-y"], ok=False)
+    check(r.returncode != 0 and "exactly one of `secret_id`" in r.stdout + r.stderr, "aws-secrets refuses both secret_id and prefix, before anything is sent")
+    for name, _, _ in dests + [("bad", 0, 0)]:
+        sh(["dest", "rm", "demo/rails", name])
+    srv.terminate(); srv.wait()
+restart_agent(PIT, PATH=real_path)
+env.pop("FAKE_KUBE", None)
+
 # 22. destroy
 p = spawn(["emergency", "destroy"]); p.expect(r"Type (DESTROY [0-9a-f]+)"); phrase = p.match.group(1); p.sendline(phrase); p.expect("vault is gone"); p.expect(pexpect.EOF)
 check(not os.path.exists(os.path.join(HOME, "vault/header.json")), "destroy removes the vault")

@@ -25,6 +25,8 @@ jobs:
       - name: Unit tests and crypto test vectors
         run: cargo test --locked --release
       - run: cargo build --locked --release
+      - name: Debug build (the e2e suite runs the API rails against a stand-in with it)
+        run: cargo build --locked
       - name: End-to-end tests (throwaway vault)
         run: |
           python3 -m venv .venv

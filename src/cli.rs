@@ -310,6 +310,14 @@ fn connect_kinds() -> PossibleValuesParser {
         PossibleValue::new("vercel").help("Vercel, with a token"),
         PossibleValue::new("github").help("GitHub, with a token or the gh CLI"),
         PossibleValue::new("fly").help("Fly.io, with a token or flyctl"),
+        PossibleValue::new("aws")
+            .help("AWS Secrets Manager and Parameter Store, with an access key or the aws CLI"),
+        PossibleValue::new("cloudflare").help("Cloudflare Workers, with an API token"),
+        PossibleValue::new("netlify").help("Netlify, with a personal access token"),
+        PossibleValue::new("railway").help("Railway, with an account token"),
+        PossibleValue::new("render").help("Render, with an API key"),
+        PossibleValue::new("supabase").help("Supabase, with an access token"),
+        PossibleValue::new("kubernetes").help("Kubernetes, with kubectl's configuration"),
     ])
 }
 
@@ -596,7 +604,7 @@ pub struct DestArgs {
     /// Which secrets: *, tag:<t>, NAME, "NAME as ALIAS", global:NAME, !NAME (repeatable).
     #[arg(long)]
     select: Vec<String>,
-    /// The connection whose access it uses (default: the one named after its kind).
+    /// The connection whose access it uses (default: the one named after its kind; `aws` for aws-secrets and aws-ssm).
     #[arg(long)]
     connection: Option<String>,
     /// What it is for (shown in listings and to AI assistants).
@@ -606,15 +614,18 @@ pub struct DestArgs {
 
 #[derive(Args, Debug)]
 pub struct ConnectArgs {
-    /// vercel | github | fly
+    /// vercel | github | fly | aws | cloudflare | netlify | railway | render | supabase | kubernetes
     #[arg(value_parser = connect_kinds())]
     kind: Option<String>,
     /// A name for this connection (default: its kind).
     #[arg(long)]
     name: Option<String>,
-    /// Borrow the vendor CLI's own sign-in instead of storing a token (github, fly).
+    /// Borrow the vendor CLI's own sign-in instead of storing a token (github, fly, aws, kubernetes).
     #[arg(long)]
     use_cli: bool,
+    /// With --use-cli for aws: the AWS CLI profile to borrow (default: its default profile).
+    #[arg(long)]
+    profile: Option<String>,
     /// Vercel team id the token belongs to.
     #[arg(long)]
     team: Option<String>,
@@ -1286,11 +1297,13 @@ pub fn run(cli: Cli) -> Result<i32> {
             let r = call("tree", json!({}))?;
             let list = r["connections"].as_array().cloned().unwrap_or_default();
             if list.is_empty() {
-                ui::note("no connections yet — `pit connect vercel|github|fly`");
+                ui::note(
+                    "no connections yet — `pit connect KIND` (`pit connect --help` lists them)",
+                );
             }
             for c in list {
                 println!(
-                    "  {:<20} {:<8} {:<6} {:<40} verified {}",
+                    "  {:<20} {:<10} {:<6} {:<40} verified {}",
                     c["name"].as_str().unwrap_or(""),
                     c["kind"].as_str().unwrap_or(""),
                     c["mode"].as_str().unwrap_or(""),
@@ -2107,7 +2120,10 @@ fn dest(d: DestCmd) -> Result<()> {
                     println!("    --set {key}=…   {help}");
                 }
                 if k.needs_connection {
-                    println!("    connection: `pit connect {}`", k.kind);
+                    println!(
+                        "    connection: `pit connect {}`",
+                        crate::rail::connection_kind(k.kind)
+                    );
                 }
             }
         }
@@ -2156,11 +2172,14 @@ fn connect(a: ConnectArgs) -> Result<()> {
     }
     let kind = a
         .kind
-        .ok_or_else(|| Error::Invalid("which service? vercel, github or fly".into()))?;
+        .ok_or_else(|| Error::Invalid("which service? `pit connect --help` lists them".into()))?;
     let name = a.name.unwrap_or_else(|| kind.clone());
     let mut config = BTreeMap::new();
     if let Some(t) = &a.team {
         config.insert("team".to_string(), t.clone());
+    }
+    if let Some(p) = &a.profile {
+        config.insert("profile".to_string(), p.clone());
     }
     if a.use_cli {
         ui::note(&format!(
@@ -2191,7 +2210,38 @@ fn connect(a: ConnectArgs) -> Result<()> {
             println!("   For an org:   fly tokens create org <org> --expiry 8760h");
             println!("2. Paste it below. Or run `pit connect fly --use-cli` to use flyctl's own sign-in.");
         }
-        _ => return invalid("connections exist for vercel, github and fly"),
+        "aws" => {
+            println!("1. Create an IAM user (or role) allowed only what The Pit does:");
+            println!("   secretsmanager:PutSecretValue, CreateSecret, ListSecrets; ssm:PutParameter, DescribeParameters");
+            println!("   (and kms:Encrypt on a customer-managed key, if you set kms_key_id).");
+            println!("2. Paste ACCESS_KEY_ID:SECRET_ACCESS_KEY below (add :SESSION_TOKEN for temporary keys).");
+            println!("   Or run `pit connect aws --use-cli [--profile NAME]` to use the aws CLI's credentials.");
+        }
+        "cloudflare" => {
+            println!("1. Open https://dash.cloudflare.com/profile/api-tokens");
+            println!("2. Create a token with Account → Workers Scripts → Edit, for the account that owns the Worker.");
+            println!("3. Paste it below.");
+        }
+        "netlify" => {
+            println!("1. Open https://app.netlify.com/user/applications#personal-access-tokens");
+            println!("2. Create a personal access token with an expiry, and paste it below.");
+        }
+        "railway" => {
+            println!("1. Open https://railway.com/account/tokens");
+            println!("2. Create an account token (scoped to the workspace that owns the project), and paste it below.");
+        }
+        "render" => {
+            println!("1. Open https://dashboard.render.com/u/settings#api-keys");
+            println!("2. Create an API key and paste it below.");
+        }
+        "supabase" => {
+            println!("1. Open https://supabase.com/dashboard/account/tokens");
+            println!("2. Create an access token and paste it below.");
+        }
+        "kubernetes" => return invalid(
+            "kubernetes uses kubectl's own configuration — run `pit connect kubernetes --use-cli`",
+        ),
+        _ => return invalid("unknown service — `pit connect --help` lists them"),
     }
     let token = prompt_hidden("Token: ")?;
     let r = call(

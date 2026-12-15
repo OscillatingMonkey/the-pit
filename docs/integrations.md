@@ -77,6 +77,154 @@ pit dest add myapp/production ci --kind github --set repo=owner/myapp --set envi
 Each value is encrypted on your machine to the repository's public key (a libsodium sealed box,
 as GitHub requires) before it is sent. GitHub's API never sees plaintext.
 
+## AWS Secrets Manager — `aws-secrets`
+
+```sh
+pit connect aws                        # paste ACCESS_KEY_ID:SECRET_ACCESS_KEY[:SESSION_TOKEN]
+pit connect aws --use-cli              # or: borrow the aws CLI's credentials (--profile NAME)
+pit dest add myapp/production aws --kind aws-secrets --set region=us-east-1 --set secret_id=myapp/production
+pit dest add myapp/production aws --kind aws-secrets --set region=us-east-1 --set prefix=myapp/production/
+```
+
+| Setting | |
+| --- | --- |
+| `region` | the AWS region, like `us-east-1` |
+| `secret_id` | one secret holding the whole channel as a JSON object (name or ARN) |
+| `prefix` | or: one secret per key, named `PREFIX` + `KEY` (give exactly one of the two) |
+| `kms_key_id` | KMS key for secrets The Pit creates (default: `aws/secretsmanager`) |
+
+Calls the Secrets Manager API over HTTPS, each request signed with AWS Signature Version 4.
+A secret that does not exist yet is created. With `secret_id`, each push replaces the whole
+JSON document: keys only that secret held are dropped (the push says so). With `prefix`, other
+secrets are left alone.
+
+The connection is shared with `aws-ssm`: both look for a connection named `aws`. An access key
+needs `secretsmanager:PutSecretValue`, `secretsmanager:CreateSecret` and
+`secretsmanager:ListSecrets` (plus `kms:Encrypt` and `kms:GenerateDataKey` on a customer-managed
+key). With `--use-cli`, The Pit runs `aws configure export-credentials` at each push (SSO and
+temporary credentials work) and stores nothing. Credentials are checked with STS
+`GetCallerIdentity`.
+
+`pit diff` lists names under `prefix` from secret metadata. It does not list a `secret_id`
+secret's keys, since that would mean reading its value.
+
+## AWS Systems Manager Parameter Store — `aws-ssm`
+
+```sh
+pit dest add myapp/production params --kind aws-ssm --set region=us-east-1 --set path=/myapp/production/
+```
+
+| Setting | |
+| --- | --- |
+| `region` | the AWS region |
+| `path` | parameter path; each key becomes `PATH/KEY` |
+| `kms_key_id` | KMS key (default: `aws/ssm`) |
+
+Each key is written as a `SecureString` parameter, overwriting the previous version. Needs
+`ssm:PutParameter` and `ssm:DescribeParameters`. `pit diff` reads parameter names one level under
+`path` (metadata only, no values).
+
+## Cloudflare Workers — `cloudflare`
+
+```sh
+pit connect cloudflare                 # API token with Account → Workers Scripts → Edit
+pit dest add myapp/production worker --kind cloudflare --set account=ACCOUNT_ID --set script=my-worker
+```
+
+| Setting | |
+| --- | --- |
+| `account` | the Cloudflare account id |
+| `script` | the Worker's name |
+
+One `PUT …/workers/scripts/SCRIPT/secrets` per secret. Cloudflare deploys a new version of the
+Worker with each one.
+
+## Netlify — `netlify`
+
+```sh
+pit connect netlify                    # personal access token
+pit dest add myapp/production site --kind netlify --set site_id=SITE_ID --set context=production
+```
+
+| Setting | |
+| --- | --- |
+| `site_id` | the site's id (Site configuration → General) |
+| `context` | `all` (default), `production`, `deploy-preview`, `branch-deploy` or `dev` |
+| `account` | the team's account id (default: looked up from the site) |
+
+Sets each variable's value for one deploy context, creating the variable if it is missing. Values
+apply on the next deploy. Netlify lists variables with their values, so `pit diff` does not ask it.
+
+## Railway — `railway`
+
+```sh
+pit connect railway                    # account token from railway.com/account/tokens
+pit dest add myapp/production api --kind railway --set project=PROJECT_ID --set environment=ENV_ID --set service=SERVICE_ID
+```
+
+| Setting | |
+| --- | --- |
+| `project` | project id |
+| `environment` | environment id |
+| `service` | service id; omit to set the environment's shared variables |
+
+One GraphQL `variableCollectionUpsert` per push, with the values in the request's variables.
+Other variables are left alone. No `pit diff` (Railway lists variables with their values).
+
+## Render — `render`
+
+```sh
+pit connect render                     # API key
+pit dest add myapp/production web --kind render --set service=srv-…
+```
+
+| Setting | |
+| --- | --- |
+| `service` | the service id (`srv-…`) |
+
+One `PUT /v1/services/ID/env-vars/KEY` per key: it adds or updates that variable and leaves the
+service's others alone. Values apply on the next deploy. No `pit diff` (Render lists variables with
+their values).
+
+## Supabase Edge Functions — `supabase`
+
+```sh
+pit connect supabase                   # access token
+pit dest add myapp/production functions --kind supabase --set project=PROJECT_REF
+```
+
+| Setting | |
+| --- | --- |
+| `project` | the project ref |
+
+One bulk upsert per push. Names starting with `SUPABASE_` are reserved and refused.
+`pit diff` reads names (Supabase lists values as digests).
+
+## Kubernetes — `kubernetes`
+
+```sh
+pit connect kubernetes --use-cli       # optional: records kubectl's current context
+pit dest add myapp/production k8s --kind kubernetes --set namespace=web --set name=myapp-secrets
+```
+
+| Setting | |
+| --- | --- |
+| `namespace` | the namespace |
+| `name` | the Secret's name |
+| `context` | kubectl context (default: the current one) |
+
+Writes an `Opaque` Secret with `kubectl apply --server-side -f -`: the manifest goes on kubectl's
+standard input, never on a command line. Server-side apply keeps the values out of the
+`last-applied-configuration` annotation, and The Pit owns only the keys it sends. File secrets go
+as they are (Secret data is base64). kubectl uses its own configuration (kubeconfig, cloud
+sign-ins); The Pit stores nothing. Pods read new values when they restart.
+`pit diff` asks kubectl for the Secret's keys only.
+
+## Docker Compose
+
+Compose reads a `.env` file next to `compose.yaml`, or the files named in `env_file:`. Point a
+`dotenv` destination at it (below); the file is written owner-only and must be git-ignored.
+
 ## A `.env` file on this machine — `dotenv`
 
 ```sh

@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- New destinations: AWS Secrets Manager (`aws-secrets`, one JSON secret for the channel or one
+  secret per key), AWS Parameter Store (`aws-ssm`, SecureString), Cloudflare Workers
+  (`cloudflare`), Netlify (`netlify`), Railway (`railway`), Render (`render`), Supabase Edge
+  Functions (`supabase`) and Kubernetes Secrets (`kubernetes`, through kubectl). Connect with
+  `pit connect aws|cloudflare|netlify|railway|render|supabase|kubernetes`; `pit connect aws
+  --use-cli [--profile NAME]` borrows the aws CLI's credentials. `pit diff` works where the
+  service can list names without values. Docker Compose is served by a `dotenv` destination.
+  See [docs/integrations.md](docs/integrations.md) and ADR-0003.
 - License: AGPL-3.0-only, with a commercial license available for closed-source or hosted use
   ([COMMERCIAL.md](COMMERCIAL.md)). Contributions are accepted under the contributor agreement in
   [CLA.md](CLA.md). Versions up to 0.1.1 stay MIT.
