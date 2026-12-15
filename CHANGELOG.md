@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.2.0 — 2026-12-15
+
+Every application secret in one place: earlier versions, rotation, more destinations, deploy keys,
+team channels, a second machine, a new vault key on demand, Linux keyring and Windows.
+
 - Windows (x86_64): `pit` runs on Windows 10 and 11. The agent listens on a named pipe only you
   can open, the vault folder and its files get owner-only access lists, the OS keyring is Windows
   Credential Manager, and `pit service install` registers a scheduled task that starts the agent
