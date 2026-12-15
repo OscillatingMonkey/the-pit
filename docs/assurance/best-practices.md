@@ -71,7 +71,7 @@ Base URL used below: `https://github.com/OscillatingMonkey/the-pit/blob/main/`
 | --- | --- | --- | --- |
 | `version_unique` | MUST | **Met** | Each release has a unique version in Cargo.toml (`pit --version`). <https://github.com/OscillatingMonkey/the-pit/blob/main/Cargo.toml> |
 | `version_semver` | SUGGESTED | **Met** | Semantic Versioning (`0.1.0`). |
-| `version_tags` | SUGGESTED | **Met** | Each release is a git tag (`v0.1.0`), created by the release script. <https://github.com/OscillatingMonkey/the-pit/blob/main/scripts/release> |
+| `version_tags` | SUGGESTED | **Met** | Each release is a git tag (`v0.1.0`); pushing it runs the Release workflow, which tests, builds and publishes. <https://github.com/OscillatingMonkey/the-pit/blob/main/.github/workflows/release.yml> |
 
 ### Release notes
 

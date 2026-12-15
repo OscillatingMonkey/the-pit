@@ -65,7 +65,19 @@ secret value**; names and fingerprints (`pit ls`) are enough. Security problems 
 
 ## Releasing (maintainers)
 
-1. Bump `version` in `Cargo.toml`, add a `## X.Y.Z — date` section to `CHANGELOG.md`, commit, and
-   wait for CI to pass.
-2. `scripts/release vX.Y.Z` — tags, creates the GitHub release, and updates the formula in
-   [homebrew-the-pit](https://github.com/OscillatingMonkey/homebrew-the-pit).
+Releases go through CI; nothing is published from a laptop (ADR-0012).
+
+1. Bump `version` in `Cargo.toml`, add a `## X.Y.Z — date` section to `CHANGELOG.md`, merge to
+   `main`, and wait for CI to pass.
+2. Tag and push from an up-to-date `main`: `scripts/release vX.Y.Z` (it checks the versions first),
+   or by hand `git tag -a vX.Y.Z -m "The Pit X.Y.Z" && git push origin vX.Y.Z`.
+3. The tag starts the [Release workflow](.github/workflows/release.yml). It checks that
+   `Cargo.toml` and `CHANGELOG.md` match the tag and that the tag is on `main`, runs the same tests
+   as CI, drafts the GitHub release with the CHANGELOG section as its notes, builds and attests the
+   binaries, publishes the release, and points the formula in
+   [homebrew-the-pit](https://github.com/OscillatingMonkey/homebrew-the-pit) at the new tag.
+
+The Homebrew step needs the repository secret `HOMEBREW_TAP_TOKEN`: a fine-grained token with
+Contents read and write on `OscillatingMonkey/homebrew-the-pit` only. Without it that job fails and
+says so; add the secret and re-run the failed job. If the version check fails, fix the files on
+`main`, delete the tag (`git push --delete origin vX.Y.Z && git tag -d vX.Y.Z`) and tag again.

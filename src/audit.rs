@@ -170,3 +170,54 @@ pub fn read(keys: &Keys, at_least: u64) -> Result<Verified> {
     }
     Ok(Verified { events, broken_at })
 }
+
+/// The log and its anchor, sealed again under new keys.
+pub struct Resealed {
+    pub log: Vec<u8>,
+    pub anchor: Vec<u8>,
+    pub entries: usize,
+}
+
+/// ADR-0011: the whole log sealed again under new keys, with its chain and
+/// anchor rebuilt, or None for an empty log.
+/// A log that does not verify is refused, since re-encrypting it would hide
+/// where it was altered.
+pub fn resealed(old: &Keys, new: &Keys, at_least: u64) -> Result<Option<Resealed>> {
+    let v = read(old, at_least)?;
+    if let Some(n) = v.broken_at {
+        return Err(Error::Refused(format!(
+            "the audit log does not verify from entry {n} on (see `pit log`); \
+             rekey re-encrypts the log, so it has to be intact first"
+        )));
+    }
+    if v.events.is_empty() {
+        return Ok(None);
+    }
+    let mut text = String::new();
+    let mut prev = GENESIS.to_string();
+    for ev in &v.events {
+        let sealed = crypto::seal(&new.log, &serde_json::to_vec(ev)?, &aad(ev.seq, &prev));
+        let line = serde_json::to_string(&Line {
+            seq: ev.seq,
+            prev,
+            sealed,
+        })?;
+        prev = line_hash(&line);
+        text.push_str(&line);
+        text.push('\n');
+    }
+    let anchor = Anchor {
+        seq: v.events.last().map(|e| e.seq).unwrap_or(0),
+        hash: prev,
+    };
+    let sealed = crypto::seal(
+        &new.log,
+        &serde_json::to_vec(&anchor)?,
+        b"the-pit/log-anchor",
+    );
+    Ok(Some(Resealed {
+        log: text.into_bytes(),
+        anchor: serde_json::to_vec(&sealed)?,
+        entries: v.events.len(),
+    }))
+}

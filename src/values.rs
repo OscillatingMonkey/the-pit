@@ -43,6 +43,20 @@ pub fn open_stored(keys: &Keys, secret_id: &str, s: &Stored) -> Result<Zeroizing
     }
 }
 
+/// ADR-0011: seal a stored value again under new keys, keeping its
+/// fingerprint and dates. Returns false for plain and one-way values, which
+/// hold no ciphertext.
+pub fn reseal(old: &Keys, new: &Keys, id: &str, s: &mut Stored) -> Result<bool> {
+    let StoredData::Sealed { sealed } = &s.data else {
+        return Ok(false);
+    };
+    let v = crypto::open(&old.value, sealed, &aad(id))?;
+    s.data = StoredData::Sealed {
+        sealed: crypto::seal(&new.value, &v, &aad(id)),
+    };
+    Ok(true)
+}
+
 pub fn open(keys: &Keys, secret: &Secret) -> Result<Option<Zeroizing<Vec<u8>>>> {
     match &secret.value {
         None => Ok(None),

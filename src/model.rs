@@ -40,6 +40,10 @@ pub struct Library {
     /// Deploy identities (`PIT-ID-…`) the owner confirmed on a first push, and when.
     #[serde(default)]
     pub deploy_ids: BTreeMap<String, i64>,
+    /// ADR-0011: the fingerprint key, kept here once the vault has been
+    /// rekeyed so fingerprints stay the same. Absent: derived from the vault key.
+    #[serde(default, with = "opt_b64")]
+    pub fingerprint_key: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

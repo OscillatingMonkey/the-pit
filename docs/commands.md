@@ -51,6 +51,8 @@ Commands:
   recover       Lost your password? Open the pit with the recovery code (or shares) and set a new
                 one
   password      Change your password
+  rekey         Re-encrypt the whole vault under a new key; password, recovery code and Touch ID
+                keep working
   mfa           Second factors: Touch ID and authenticator codes
   quick-unlock  Touch ID quick unlock on this Mac (on|off)
   settings      Show or change settings (session length, idle lock, …)
@@ -1234,6 +1236,17 @@ Options:
 Change your password
 
 Usage: pit password
+
+Options:
+  -h, --help  Print help
+```
+
+## pit rekey
+
+```
+Re-encrypt the whole vault under a new key; password, recovery code and Touch ID keep working
+
+Usage: pit rekey
 
 Options:
   -h, --help  Print help

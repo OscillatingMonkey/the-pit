@@ -119,8 +119,8 @@ pit backup diff gdrive:latest        # is Google Drive's newest copy the same as
 
 Secrets are compared by fingerprint, never by value. Diffs cover projects, channels, secrets (value,
 protection, description, tags), destinations, connections, settings and second factors. Diffing
-needs the pit unlocked. A backup of a *different* vault opens with `--password` (the password it was
-made with).
+needs the pit unlocked. A backup of a *different* vault, or one taken before `pit rekey`, opens with
+`--password` (the password it was made with).
 
 ### Restore
 
@@ -133,6 +133,10 @@ Before replacing anything, restore shows what going back would undo (when the pi
 asks. The vault being replaced is saved first, as `~/.the-pit/backups/before-restore-…`, so a restore
 can itself be undone. The restored vault opens with the password (or recovery code) that was current
 when the backup was taken.
+
+`pit rekey` does not touch backups: a snapshot taken before it stays under the old vault key and
+keeps opening with the password and recovery code of its time (see
+[security.md](security.md#changing-the-vault-key)). Delete old snapshots if the old key may be exposed.
 
 ### On a new computer
 

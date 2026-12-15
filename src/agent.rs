@@ -574,6 +574,7 @@ fn init(state: &Shared, caller: &Caller, req: &Request) -> Result<Value> {
         projects: Default::default(),
         connections: Default::default(),
         contacts: Default::default(),
+        fingerprint_key: None,
         mfa: crate::model::Mfa {
             touch_id,
             totp_secret: None,
@@ -643,16 +644,7 @@ fn unlock(state: &Shared, caller: &Caller, req: &Request) -> Result<Value> {
         "recovery" => {
             let code = arg_str(req, "code")
                 .ok_or_else(|| Error::Invalid("recovery code required".into()))?;
-            let rk = if code.trim_start().to_uppercase().starts_with("PIT-S-") {
-                let shares: Vec<Vec<u8>> = code
-                    .split([',', '\n'])
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|s| crate::codes::decode("S", s).map(|z| z.to_vec()))
-                    .collect::<Result<_>>()?;
-                crate::shamir::combine(&shares)?
-            } else {
-                crate::codes::decode("R", code)?
-            };
+            let rk = recovery_key(code)?;
             header.unwrap(Unlocker::Recovery(&rk))
         }
         "touchid" => {
@@ -673,8 +665,9 @@ fn unlock(state: &Shared, caller: &Caller, req: &Request) -> Result<Value> {
             return Err(e);
         }
     };
-    let keys = Keys::from(vmk);
+    let mut keys = Keys::from(vmk);
     let (mut lib, generation) = vault::load_library(&header, &keys)?;
+    keys.adopt(&lib)?;
 
     match method {
         "touchid" => {
@@ -722,9 +715,24 @@ fn unlock(state: &Shared, caller: &Caller, req: &Request) -> Result<Value> {
     Ok(json!({"unlocked": true, "expires_in": expires_in, "must_reset_password": recovery}))
 }
 
+/// The recovery key from a recovery code (`PIT-R-…`) or from shares
+/// (`PIT-S-…`, separated by commas or new lines).
+pub fn recovery_key(code: &str) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+    if code.trim_start().to_uppercase().starts_with("PIT-S-") {
+        let shares: Vec<Vec<u8>> = code
+            .split([',', '\n'])
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| crate::codes::decode("S", s).map(|z| z.to_vec()))
+            .collect::<Result<_>>()?;
+        crate::shamir::combine(&shares)
+    } else {
+        crate::codes::decode("R", code)
+    }
+}
+
 /// The second factor after a password: Touch ID if enabled, else (or if Touch
 /// ID is cancelled) an authenticator code.
-fn second_factor(lib: &mut Library, auth: Option<&Auth>) -> Result<()> {
+pub fn second_factor(lib: &mut Library, auth: Option<&Auth>) -> Result<()> {
     if let (Some(code), Some(secret)) = (
         auth.and_then(|a| a.totp.as_deref()),
         lib.mfa.totp_secret.as_ref(),

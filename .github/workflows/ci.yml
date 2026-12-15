@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  # The release workflow runs these same jobs before it publishes anything (ADR-0012).
+  workflow_call:
 
 permissions:
   contents: read
@@ -44,3 +46,5 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - run: cargo build --locked --release
       - run: cargo test --locked --release
+      - name: Every use of a cryptographic crate is in docs/crypto-migration.md
+        run: scripts/crypto-inventory
