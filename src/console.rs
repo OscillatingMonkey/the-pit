@@ -130,7 +130,7 @@ fn apply_context(words: &mut Vec<String>, ctx: &str) {
     let takes_target = ["push", "diff", "ls", "list"];
     let takes_scope = [
         "set", "declare", "reveal", "view", "show", "get", "rm", "delete", "remove", "verify",
-        "rollback", "edit",
+        "rollback", "edit", "rotate",
     ];
     let cmd = words[0].clone();
     let positional: Vec<&String> = words

@@ -385,6 +385,8 @@ pub fn import(s: &mut Session, dir: &str, map_text: &str, dry: bool) -> Result<V
                             ("environment".into(), format!("{{{env}}}")),
                         ]),
                         connection: None,
+                        pushed: BTreeMap::new(),
+                        pushed_at: 0,
                     };
                     let ch = lib.channel_mut(&pname, &cname)?;
                     if !ch.destinations.contains_key(&stem) {
@@ -417,6 +419,8 @@ pub fn import(s: &mut Session, dir: &str, map_text: &str, dry: bool) -> Result<V
                         },
                         config: dm.config.clone(),
                         connection: dm.connection.clone(),
+                        pushed: BTreeMap::new(),
+                        pushed_at: 0,
                     },
                 );
                 n_dest += 1;

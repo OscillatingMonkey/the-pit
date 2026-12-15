@@ -81,12 +81,21 @@ pub fn secret_line(s: &Value, indent: &str) {
             )
         );
     }
+    // ADR-0004: a secret due within 14 days says so in the listing.
+    let due = match (s["due"]["what"].as_str(), s["due"]["in_secs"].as_i64()) {
+        (Some("expires"), Some(i)) if i <= 0 => paint("33", " expired"),
+        (Some("expires"), Some(i)) => paint("33", &format!(" expires in {}d", i / 86400)),
+        (Some(_), Some(i)) if i <= 0 => paint("33", " rotation overdue"),
+        (Some(_), Some(i)) => paint("33", &format!(" rotate in {}d", i / 86400)),
+        _ => String::new(),
+    };
     println!(
-        "{indent}{:<34} {} {:<7}{}  {}",
+        "{indent}{:<34} {} {:<7}{}{}  {}",
         name,
         state,
         prot,
         kind,
+        due,
         dim(s["description"]
             .as_str()
             .unwrap_or("")

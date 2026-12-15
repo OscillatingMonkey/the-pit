@@ -527,6 +527,7 @@ fn status(state: &Shared) -> Result<Value> {
             .unwrap_or(0));
         v["mfa"] = json!({"touch_id": s.lib.mfa.touch_id, "totp": s.lib.mfa.totp_secret.is_some()});
         v["projects"] = json!(s.lib.projects.len());
+        v["due"] = crate::rotation::counts(&s.lib, crate::model::now());
     }
     Ok(v)
 }

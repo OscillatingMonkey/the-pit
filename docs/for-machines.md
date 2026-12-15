@@ -47,7 +47,8 @@ pit mcp-config                              # JSON for other MCP clients
 | `pit_declare` | declare a secret (no value) with a description | on protected channels |
 | `pit_generate` | fill an **empty** secret with a random value | on protected channels |
 | `pit_push` | push a channel to its destinations (`dry_run` to preview) | **always** (unless the person ran `pit elevate --ai`) |
-| `pit_diff` | names in the channel vs. names at each destination | — |
+| `pit_diff` | names in the channel vs. names at each destination; which values changed since the last push, and (local files) which differ there | — |
+| `pit_due` | secrets and tokens due for rotation, secrets past or near expiry (names and dates) | — |
 | `pit_log` | recent audit entries (pushes and where they went) | — |
 
 A push request shows the person a Touch ID prompt naming the AI client and what it asked for.

@@ -212,6 +212,22 @@ pub struct Secret {
     pub history: Vec<Stored>,
     pub created: i64,
     pub updated: i64,
+    /// ADR-0004: how often the value should be replaced; due counts from the current value's `set_at`.
+    #[serde(default)]
+    pub rotate_every_secs: Option<u64>,
+    /// ADR-0004: the program `pit rotate` runs for a new value (split like the `command` rail; stdout is the value).
+    #[serde(default)]
+    pub rotate_command: Option<String>,
+    /// ADR-0005: who to ask about it, what uses it, where it is managed, and when the issuer ends it.
+    #[serde(default)]
+    pub owner: String,
+    #[serde(default)]
+    pub used_by: Vec<String>,
+    #[serde(default)]
+    pub url: String,
+    /// Start of the expiry day (UTC), as a Unix time.
+    #[serde(default)]
+    pub expires: Option<i64>,
 }
 
 impl Secret {
@@ -269,6 +285,11 @@ pub struct Destination {
     /// The connection whose delegated access is used. Defaults to the one named after the kind.
     #[serde(default)]
     pub connection: Option<String>,
+    /// ADR-0006: the fingerprint each secret had when the last successful push sent it, by delivered name.
+    #[serde(default)]
+    pub pushed: BTreeMap<String, String>,
+    #[serde(default)]
+    pub pushed_at: i64,
 }
 
 /// Delegated access to a service: the token The Pit uses to push there.
@@ -290,6 +311,9 @@ pub struct Connection {
     pub created: i64,
     #[serde(default)]
     pub verified_at: i64,
+    /// ADR-0004: how often the token should be replaced; due counts from when it was set.
+    #[serde(default)]
+    pub rotate_every_secs: Option<u64>,
 }
 
 pub fn valid_name(kind: &str, s: &str) -> Result<()> {

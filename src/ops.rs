@@ -104,6 +104,8 @@ const AI_REFUSED: &[&str] = &[
     "share.accept",
     "share.cancel",
     "contact.rm",
+    "secret.rotate",
+    "secret.rotate_command",
 ];
 
 const ALWAYS_APPROVE: &[&str] = &[
@@ -127,6 +129,8 @@ const ALWAYS_APPROVE: &[&str] = &[
     "secret.rm",
     "secret.rollback",
     "share.send",
+    "secret.rotate",
+    "secret.rotate_command",
 ];
 
 /// A scope is protected if a protected channel can see what is in it: the
@@ -308,6 +312,10 @@ pub fn needs_approval(state: &Shared, caller: &Caller, req: &Request) -> Result<
         // closing windows, and listing contacts hand out no value.
         "share.request" | "share.open" | "share.pending" | "share.cancel" | "contact.list"
         | "contact.rm" => false,
+        // A rotation reminder changes no value and no destination.
+        "conn.edit" => ai,
+        // Listings of names, dates and fingerprints (ADR-0004, ADR-0005).
+        "due" | "secret.info" => false,
         _ => false,
     };
     Ok(if need { Some(reason) } else { None })
@@ -512,6 +520,23 @@ pub fn dispatch(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value
 
         "secret.declare" | "secret.set" | "secret.generate" => secret_set(s, caller, req),
         "secret.edit" => secret_edit(s, caller, req),
+        "secret.info" => crate::rotation::info(
+            &s.lib,
+            &scope(req)?,
+            arg(req, "name")?,
+            caller.client == "mcp",
+        ),
+        "secret.rotate" => {
+            crate::rotation::rotate(s, &caller.actor, &scope(req)?, arg(req, "name")?)
+        }
+        "secret.rotate_command" => crate::rotation::set_command(
+            s,
+            &caller.actor,
+            &scope(req)?,
+            arg(req, "name")?,
+            o(req, "command").unwrap_or(""),
+        ),
+        "due" => Ok(crate::rotation::due(&s.lib, now(), u(req, "within_secs"))),
         "secret.rm" => {
             let sc = scope(req)?;
             let name = s_(req, "name")?;
@@ -640,6 +665,12 @@ pub fn dispatch(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value
         }
 
         "conn.add" => conn_add(s, caller, req),
+        "conn.edit" => crate::rotation::conn_edit(
+            s,
+            &caller.actor,
+            arg(req, "name")?,
+            u(req, "rotate_every_secs"),
+        ),
         "conn.verify" => {
             let name = s_(req, "name")?;
             let conn = s
@@ -962,6 +993,12 @@ pub fn new_secret(name: &str, protection: Protection, kind: Kind) -> Secret {
         history: vec![],
         created: now(),
         updated: now(),
+        rotate_every_secs: None,
+        rotate_command: None,
+        owner: String::new(),
+        used_by: vec![],
+        url: String::new(),
+        expires: None,
     }
 }
 
@@ -980,6 +1017,7 @@ pub fn secret_meta(sec: &Secret) -> Value {
         "fp": sec.fingerprint(),
         "updated": fmt_time(sec.updated),
         "versions": sec.history.len() + sec.value.is_some() as usize,
+        "due": crate::rotation::soonest(sec, now()),
     })
 }
 
@@ -1034,6 +1072,9 @@ fn tree(lib: &Library, only: Option<&str>) -> Value {
         "connections": lib.connections.values().map(|c| json!({
             "name": c.name, "kind": c.kind, "mode": c.mode, "account": c.account,
             "description": c.description, "verified": fmt_time(c.verified_at), "config": c.config,
+            "rotate_every_secs": c.rotate_every_secs,
+            "token_age_secs": now() - crate::rotation::token_set_at(c),
+            "rotate_in_secs": crate::rotation::conn_rotate_at(c).map(|t| t - now()),
         })).collect::<Vec<_>>(),
     })
 }
@@ -1069,7 +1110,7 @@ fn needs(lib: &Library, only: Option<&str>) -> Value {
 // ---------------------------------------------------------------------------
 // secrets
 
-fn generate(len: usize, charset: &str) -> Zeroizing<Vec<u8>> {
+pub(crate) fn generate(len: usize, charset: &str) -> Zeroizing<Vec<u8>> {
     let alphabet: &[u8] = match charset {
         "hex" => b"0123456789abcdef",
         "alnum" => b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
@@ -1329,6 +1370,7 @@ fn secret_edit(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value>
             valid_name("secret", n)?;
             sec.name = n.into();
         }
+        crate::rotation::apply_edit(&mut sec, &req.args)?;
         Ok(())
     })();
     let key = sec.name.clone();
@@ -1370,6 +1412,8 @@ fn dest_upsert(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value>
         select: vec![],
         config: BTreeMap::new(),
         connection: None,
+        pushed: BTreeMap::new(),
+        pushed_at: 0,
     });
     if let Some(k) = o(req, "kind") {
         d.kind = k.into();
@@ -1423,6 +1467,15 @@ fn conn_add(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value> {
     let kind = s_(req, "kind")?;
     let mode = o(req, "mode").unwrap_or("token").to_string();
     let config = map(req, "config");
+    // A reconnect replaces the token, not the reminder to replace it.
+    let rotate_every_secs = match u(req, "rotate_every_secs") {
+        Some(v) => crate::rotation::rotate_every(v)?,
+        None => s
+            .lib
+            .connections
+            .get(&name)
+            .and_then(|c| c.rotate_every_secs),
+    };
     let token = o(req, "token").map(|t| Zeroizing::new(t.trim().to_string()));
     let account = match mode.as_str() {
         "token" => {
@@ -1460,6 +1513,7 @@ fn conn_add(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value> {
         config,
         created: now(),
         verified_at: now(),
+        rotate_every_secs,
     };
     s.lib.connections.insert(name.clone(), conn);
     s.save()?;
@@ -1648,6 +1702,7 @@ fn push(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value> {
         ));
     }
     let mut results = vec![];
+    let mut recorded = false;
     for d in dests {
         // Logged before anything is sent: if the log cannot be written, nothing goes out.
         if !dry {
@@ -1661,6 +1716,27 @@ fn push(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value> {
         let r = push_one(s, &project, &channel, protected, &d, dry, force);
         let (ok, value) = match r {
             Ok((v, keys, skipped, address, via)) => {
+                // ADR-0006: remember what this push sent, for `pit diff`.
+                if !dry {
+                    if let Some(dd) = s
+                        .lib
+                        .channel_mut(&project, &channel)?
+                        .destinations
+                        .get_mut(&d.name)
+                    {
+                        dd.pushed = keys
+                            .iter()
+                            .filter_map(|k| {
+                                Some((
+                                    k["name"].as_str()?.to_string(),
+                                    k["fp"].as_str()?.to_string(),
+                                ))
+                            })
+                            .collect();
+                        dd.pushed_at = now();
+                        recorded = true;
+                    }
+                }
                 s.audit(
                     "push",
                     &caller.actor,
@@ -1683,6 +1759,9 @@ fn push(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value> {
             }
         };
         results.push(json!({"ok": ok, "result": value}));
+    }
+    if recorded {
+        s.save()?;
     }
     Ok(json!({"project": project, "channel": channel, "dry_run": dry, "results": results}))
 }
@@ -1770,6 +1849,18 @@ fn remote(s: &Session, req: &Request) -> Result<Value> {
                 .filter(|x| x.secret.is_set())
                 .map(|x| x.deliver_as.clone())
                 .collect();
+            let current: Vec<crate::drift::Current> = selected
+                .iter()
+                .filter(|x| resolve::pushable(x.secret).is_ok())
+                .map(|x| crate::drift::Current {
+                    name: x.deliver_as.clone(),
+                    filename: match &x.secret.kind {
+                        Kind::File { filename } => Some(filename.clone()),
+                        Kind::Text => None,
+                    },
+                    fp: x.secret.fingerprint().unwrap_or("").to_string(),
+                })
+                .collect();
             let ctx = rail::Ctx {
                 project: &project,
                 channel: &channel,
@@ -1781,7 +1872,7 @@ fn remote(s: &Session, req: &Request) -> Result<Value> {
                 force: false,
             };
             let remote = rail::remote_names(&d.kind, &ctx)?;
-            Ok(match remote {
+            let mut entry = match remote {
                 Some(r) => json!({
                     "destination": d.name,
                     "address": rail::address(&d.kind, &ctx.config),
@@ -1792,7 +1883,9 @@ fn remote(s: &Session, req: &Request) -> Result<Value> {
                 None => {
                     json!({"destination": d.name, "address": rail::address(&d.kind, &ctx.config), "note": "this kind cannot be listed"})
                 }
-            })
+            };
+            crate::drift::annotate(&mut entry, s, d, &current, &ctx)?;
+            Ok(entry)
         })();
         out.push(entry.unwrap_or_else(|e| json!({"destination": d.name, "error": e.to_string()})));
     }
@@ -1908,6 +2001,8 @@ fn run_env(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value> {
             },
             config: BTreeMap::new(),
             connection: None,
+            pushed: BTreeMap::new(),
+            pushed_at: 0,
         },
     };
     let mut env = serde_json::Map::new();

@@ -31,6 +31,8 @@ Commands:
   reveal        Show a secret's value (needs approval) [aliases: view, show, get]
   verify        Check a candidate value against a secret without revealing it (works for one-way
                 secrets)
+  due           Secrets and tokens due for rotation, and secrets past or near their expiry
+  rotate        Replace a secret's value: run its rotate command, or generate a new one
   rollback      Put a secret's previous value back
   dest          Where a channel's secrets go
   connect       Delegate access to a service so The Pit can push there (vercel, github, fly)
@@ -169,10 +171,11 @@ Options:
 ```
 Show projects, channels, secrets (names and fingerprints only) and destinations
 
-Usage: pit ls [TARGET]
+Usage: pit ls [TARGET] [NAME]
 
 Arguments:
-  [TARGET]  Only this project or PROJECT/CHANNEL[/CHANNEL…]
+  [TARGET]  Only this project or PROJECT/CHANNEL[/CHANNEL…] (or global, with NAME)
+  [NAME]    One secret in TARGET: everything about it except its value
 
 Options:
   -h, --help  Print help
@@ -440,6 +443,27 @@ Arguments:
           .pit.toml)
 
 Options:
+      --connection <CONNECTION>
+          Edit this connection instead of a secret (takes --rotate-every only)
+
+      --rotate-every <ROTATE_EVERY>
+          How often to replace it, e.g. 90d; `off` to stop reminding
+
+      --rotate-command <ROTATE_COMMAND>
+          The program `pit rotate` runs; it prints the new value. Empty to remove (needs approval)
+
+      --owner <OWNER>
+          Who to ask about it
+
+      --used-by <USED_BY>
+          What uses it (comma-separated)
+
+      --url <URL>
+          Where it is issued or managed
+
+      --expires <EXPIRES>
+          When the issuer ends it: YYYY-MM-DD, or a time from today such as 90d; `off` to clear
+
       --rename <RENAME>
           Its new name
 
@@ -519,6 +543,34 @@ Arguments:
              .pit.toml)
 
 Options:
+  -h, --help  Print help
+```
+
+## pit due
+
+```
+Secrets and tokens due for rotation, and secrets past or near their expiry
+
+Usage: pit due [OPTIONS]
+
+Options:
+      --within <WITHIN>  How far ahead to look, e.g. 30d (default 14d) [default: 14d]
+  -h, --help             Print help
+```
+
+## pit rotate
+
+```
+Replace a secret's value: run its rotate command, or generate a new one
+
+Usage: pit rotate [OPTIONS] [ARGS]...
+
+Arguments:
+  [ARGS]...  [SCOPE] NAME — scope is global, PROJECT or PROJECT/CHANNEL[/CHANNEL…] (defaults to
+             .pit.toml)
+
+Options:
+      --push  Then push to every destination that receives it, without asking
   -h, --help  Print help
 ```
 
@@ -741,6 +793,9 @@ Options:
 
       --verify <VERIFY>
           Re-check an existing connection with its service
+
+      --rotate-every <ROTATE_EVERY>
+          Remind you to replace the token this often, e.g. 90d (kept when you reconnect)
 
   -h, --help
           Print help (see a summary with '-h')

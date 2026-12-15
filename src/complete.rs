@@ -429,6 +429,10 @@ impl Engine {
             "to" | "from" if top == "backup" => self.backup_targets(),
             "name" if top == "project" && sub != "add" => self.projects(),
             "name" if top == "disconnect" => self.connections(),
+            "name" if top == "ls" || top == "list" => typed
+                .first()
+                .map(|t| self.secrets_in(t))
+                .unwrap_or_default(),
             "name" if top == "dest" && sub != "add" => {
                 scope.map(|s| self.destinations_in(&s)).unwrap_or_default()
             }

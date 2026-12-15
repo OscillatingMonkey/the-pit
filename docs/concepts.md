@@ -129,6 +129,25 @@ A destination is a place one channel's secrets go. It has:
 
 File secrets are only picked by wildcards for `files` destinations; name them explicitly elsewhere.
 
+#### Rotation, expiry and who owns it
+
+```sh
+pit edit myapp/production STRIPE_KEY --rotate-every 90d     # remind me 90 days after each new value
+pit edit myapp/production STRIPE_KEY --expires 2027-03-01   # the issuer ends it then (or --expires 365d)
+pit edit myapp/production STRIPE_KEY --owner payments --used-by api,worker --url https://dashboard.stripe.com/apikeys
+pit ls myapp/production STRIPE_KEY                          # everything about it, except the value
+pit due                                                     # overdue first, then due within 14 days
+pit rotate myapp/production STRIPE_KEY                      # replace the value, then offer to push it
+```
+
+A secret is due for rotation its period after its current value was set; `pit status`, `pit doctor`,
+`pit needs` and `pit ls` say so when something is overdue or due within 14 days. `pit rotate`
+generates a new value at the old length (base64url), or runs the secret's **rotate command**
+(`pit edit … --rotate-command "~/bin/new-stripe-key --live"`): a program, run without a shell, that prints
+the new value on stdout. Setting a rotate command and rotating always ask for approval, and AI
+clients can do neither. The old value stays in history, so `pit rollback` puts it back. After a
+rotation, `pit diff` shows which destinations still hold the old value.
+
 ## Connections: delegated access
 
 To push to a service, The Pit needs to be allowed in. `pit connect vercel` walks you through creating
@@ -138,6 +157,10 @@ and `fly` you can instead let The Pit borrow the CLI you are already signed in w
 
 A destination uses the connection named after its kind, or `--connection NAME`, or a token kept as a
 channel secret (`--set token_from=VERCEL_TOKEN`).
+
+`pit connections` shows how old each token is. `pit connect vercel --rotate-every 90d` (or later,
+`pit edit --connection vercel --rotate-every 90d`) adds the token to `pit due` when it should be
+replaced; connecting again with a new token keeps the period.
 
 ## Sessions and approvals
 

@@ -285,6 +285,8 @@ fn open_bundle(s: &Session, data: &[u8], passphrase: Option<&str>) -> Result<Pay
 /// Re-seal portable values under this vault's keys.
 fn adopt_secret(s: &Session, sec: &mut Secret) -> Result<()> {
     sec.history.clear();
+    // ADR-0004: what `pit rotate` runs is only ever set in this vault, never taken from a bundle.
+    sec.rotate_command = None;
     if let Some(st) = sec.value.take() {
         sec.value = Some(match (&st.data, sec.protection) {
             (StoredData::Plain { bytes }, Protection::Sealed) => {
@@ -329,9 +331,12 @@ pub fn import_bundle(
                     dropped.push(format!("{pn}/{cn} → {} ({})", d.name, d.kind));
                 }
             } else {
-                for d in ch.destinations.values() {
+                for d in ch.destinations.values_mut() {
                     crate::model::valid_slug("destination", &d.name)?;
                     crate::rail::kind_info(&d.kind)?;
+                    // ADR-0006: fingerprints from another vault mean nothing here.
+                    d.pushed.clear();
+                    d.pushed_at = 0;
                 }
             }
         }

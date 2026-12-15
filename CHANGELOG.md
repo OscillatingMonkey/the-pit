@@ -10,6 +10,20 @@
   --use-cli [--profile NAME]` borrows the aws CLI's credentials. `pit diff` works where the
   service can list names without values. Docker Compose is served by a `dotenv` destination.
   See [docs/integrations.md](docs/integrations.md) and ADR-0003.
+- Rotation reminders (issue #10): `pit edit … --rotate-every 90d` on a secret, and
+  `pit connect … --rotate-every 90d` or `pit edit --connection NAME --rotate-every 90d` on a
+  connection token. `pit due` lists what is overdue, then what is due soon; `pit status`,
+  `pit doctor`, `pit needs` and `pit ls` say when something is overdue or due within 14 days, and
+  `pit connections` shows each token's age. `pit rotate` replaces a value (generated, or printed by
+  a rotate command you set with `pit edit … --rotate-command`), keeps the old one in history, and
+  offers to push it. Rotating and setting a rotate command always ask for approval; AI clients can
+  list what is due (`pit_due`) but cannot rotate.
+- A secret can record its owner, what uses it, where it is managed and when its issuer ends it:
+  `pit edit … --owner --used-by --url --expires 2027-03-01` (or `--expires 90d`). `pit ls SCOPE NAME`
+  shows everything about one secret except its value; expiry dates appear in `pit due`.
+- `pit diff` lists secrets changed since the last push to each destination, and, for `.env` files
+  and file destinations, values that were edited there by hand. Each destination says which check
+  was made.
 - License: AGPL-3.0-only, with a commercial license available for closed-source or hosted use
   ([COMMERCIAL.md](COMMERCIAL.md)). Contributions are accepted under the contributor agreement in
   [CLA.md](CLA.md). Versions up to 0.1.1 stay MIT.
