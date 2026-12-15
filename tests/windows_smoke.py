@@ -68,6 +68,8 @@ try:
         return json.loads(data)
 
     r = sh(["agent"], ok=False)
+    if "already running" not in r.stderr:
+        print(subprocess.run(["icacls", HOME], capture_output=True, text=True, errors="replace").stdout)
     check(r.returncode != 0 and "already running" in r.stderr, "a second agent is refused" + ("" if "already running" in r.stderr else " — exit %s, stderr: %r" % (r.returncode, r.stderr)))
 
     r = raw("init", {"name": "smoke"}, {"password": PW})

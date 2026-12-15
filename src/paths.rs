@@ -285,15 +285,22 @@ pub fn check_home_permissions() -> Result<()> {
     if !h.exists() {
         return Ok(());
     }
+    let sddl = crate::win::sddl_of(&h)?;
     let (mine, private) = sddl_owner_only(
-        &crate::win::sddl_of(&h)?,
+        &sddl,
         crate::win::my_sid()?,
         crate::win::default_owner_sid().ok(),
     );
     if !mine {
+        let owner = sddl
+            .strip_prefix("O:")
+            .and_then(|r| r.split("G:").next())
+            .and_then(|r| r.split("D:").next())
+            .unwrap_or("?");
         return Err(Error::Refused(format!(
-            "{} is not owned by you",
-            h.display()
+            "{} is not owned by you (owner {owner}, you are {})",
+            h.display(),
+            crate::win::my_sid()?
         )));
     }
     if !private {
@@ -334,14 +341,14 @@ fn sddl_owner_only(sddl: &str, sid: &str, default_owner: Option<&str>) -> (bool,
         .strip_prefix("O:")
         .and_then(|r| r.split("D:").next())
         .unwrap_or("");
-    let alias = |s: &str| {
-        if s == "BA" {
-            "S-1-5-32-544".to_string()
-        } else {
-            s.to_string()
-        }
+    // SDDL abbreviates some SIDs: `BA` is BUILTIN\Administrators, and `LA` is this machine's
+    // built-in Administrator account (a local SID ending in -500), which may be us.
+    let alias = |s: &str| match s {
+        "BA" => "S-1-5-32-544".to_string(),
+        "LA" if sid.ends_with("-500") => sid.to_string(),
+        _ => s.to_string(),
     };
-    let mine = owner == sid || default_owner.is_some_and(|d| alias(owner) == alias(d));
+    let mine = alias(owner) == sid || default_owner.is_some_and(|d| alias(owner) == alias(d));
     let Some(dacl) = sddl.split_once("D:").map(|(_, d)| d) else {
         return (mine, false);
     };
@@ -350,7 +357,7 @@ fn sddl_owner_only(sddl: &str, sid: &str, default_owner: Option<&str>) -> (bool,
     for ace in aces.split(')').filter(|a| !a.is_empty()) {
         let fields: Vec<&str> = ace.trim_start_matches('(').split(';').collect();
         let allow = fields.first().map(|t| t.starts_with('A')).unwrap_or(false);
-        if allow && fields.last() != Some(&sid) {
+        if allow && fields.last().map(|f| alias(f)) != Some(sid.to_string()) {
             private = false;
         }
     }
@@ -462,5 +469,15 @@ mod tests {
             (true, true)
         );
         assert_eq!(sddl_owner_only(&elevated, ME, Some(ME)), (false, true));
+        // The built-in Administrator account (…-500) is written `LA`.
+        let admin = "S-1-5-21-7-8-9-500";
+        assert_eq!(
+            sddl_owner_only("O:LAD:P(A;OICI;FA;;;LA)", admin, None),
+            (true, true)
+        );
+        assert_eq!(
+            sddl_owner_only("O:LAD:P(A;OICI;FA;;;LA)", ME, None),
+            (false, false)
+        );
     }
 }

@@ -91,3 +91,7 @@ Run from an elevated prompt, Windows makes BUILTIN\Administrators, not the user,
 `pit` creates. The ownership check therefore accepts the user's SID or the owner this process's
 token assigns by default (`TokenOwner`), and nothing else. A home folder some other account owns is
 still refused. Found by the first CI run on Windows, which runs elevated.
+
+SDDL also writes the machine's built-in Administrator account (a local SID ending in -500, as
+GitHub's Windows runner user is) as `LA`, and BUILTIN\Administrators as `BA`. The owner-only check
+resolves both before comparing, so that account's own vault folder is recognised as its own.
