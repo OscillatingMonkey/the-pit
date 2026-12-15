@@ -93,7 +93,13 @@ pub fn backend() -> Option<&'static str> {
 fn test_item(account: &str) -> std::path::PathBuf {
     let safe: String = account
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     crate::paths::home().join("test-keychain").join(safe)
 }

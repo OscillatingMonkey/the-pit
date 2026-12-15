@@ -34,7 +34,7 @@ request description:
 cargo build
 cargo test                                   # unit tests and crypto test vectors
 pip install --require-hashes -r tests/requirements.txt
-cargo build --release && PIT_BIN=target/release/pit python3 tests/e2e.py
+cargo build --release --features e2e && PIT_BIN=target/release/pit python3 tests/e2e.py   # e2e build: never touches the login Keychain (ADR-0013)
 ```
 
 The end-to-end suite creates a throwaway vault in a temporary `PIT_HOME`; it never touches

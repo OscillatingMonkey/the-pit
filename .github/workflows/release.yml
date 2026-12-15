@@ -105,6 +105,8 @@ jobs:
       - name: Build
         run: |
           cargo build --locked --release
+          # ADR-0013: a shipped binary must use the real keychain and carry no test hooks.
+          if target/release/pit --version | grep -q "e2e build"; then echo "::error::release binary was built with the e2e feature"; exit 1; fi
           name="pit-${TAG#v}-${{ matrix.platform }}"
           mkdir "$name" && cp target/release/pit LICENSE README.md "$name/"
           tar czf "$name.tar.gz" "$name"

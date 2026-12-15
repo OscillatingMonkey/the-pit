@@ -39,7 +39,7 @@ another project, read [docs/for-machines.md](docs/for-machines.md) instead.
 
 ```sh
 cargo test                         # unit tests (crypto, shamir, totp, codes, importer, password policy)
-cargo build && python tests/e2e.py # end-to-end against a throwaway PIT_HOME (needs pexpect)
+cargo build --release --features e2e && PIT_BIN=target/release/pit python tests/e2e.py # end-to-end against a throwaway PIT_HOME (needs pexpect; e2e build keeps keychain items there too, ADR-0013)
 scripts/gen-commands-doc           # after changing the CLI
 ```
 

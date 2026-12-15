@@ -833,8 +833,8 @@ r = sh(["push", "demo/rails", "k8s", "-y"], ok=False)
 check("namespace `Not_Valid` is not valid" in r.stdout + r.stderr, "kubernetes settings are checked before kubectl runs")
 sh(["dest", "rm", "demo/rails", "k8s"])
 
-# The API rails need a debug build: only debug builds honour PIT_TEST_API_BASE.
-DEBUG_BIN = os.environ.get("PIT_DEBUG_BIN") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "target", "debug", "pit")
+# The API rails need PIT_TEST_API_BASE, which only e2e builds honour (ADR-0013).
+DEBUG_BIN = os.environ.get("PIT_DEBUG_BIN") or PIT
 if not os.path.exists(DEBUG_BIN):
     print("SKIP API rails (aws, cloudflare, netlify, railway, render, supabase): no debug build at", DEBUG_BIN, "- run `cargo build`")
 else:

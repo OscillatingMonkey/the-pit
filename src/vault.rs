@@ -553,10 +553,13 @@ pub fn stage_rekey(files: &[(String, Vec<u8>)]) -> Result<()> {
         paths::write_private(&dir.join(&name), bytes)?;
         plan.push((name, rel.clone()));
     }
+    // ADR-0013: e2e builds can stop here to test both sides of the commit point.
+    #[cfg(feature = "e2e")]
     if std::env::var("PIT_TEST_FAULT").as_deref() == Ok("rekey-before-commit") {
         std::process::exit(86);
     }
     paths::write_private(&dir.join(PLAN), &serde_json::to_vec(&plan)?)?;
+    #[cfg(feature = "e2e")]
     if std::env::var("PIT_TEST_FAULT").as_deref() == Ok("rekey-after-commit") {
         std::process::exit(86);
     }

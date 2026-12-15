@@ -16,11 +16,11 @@ pub fn agent() -> ureq::Agent {
         .build()
 }
 
-/// ADR-0003: debug builds only, the end-to-end suite aims the API rails (aws, cloudflare, netlify,
-/// railway, render, supabase) at a stand-in server on the loopback address with
-/// `PIT_TEST_API_BASE=http://127.0.0.1:PORT`. Release builds compile this out.
+/// ADR-0003, ADR-0013: in e2e builds only, the end-to-end suite aims the API rails (aws,
+/// cloudflare, netlify, railway, render, supabase) at a stand-in server on the loopback address
+/// with `PIT_TEST_API_BASE=http://127.0.0.1:PORT`. Release builds compile this out.
 fn test_base() -> Option<String> {
-    #[cfg(debug_assertions)]
+    #[cfg(feature = "e2e")]
     if let Ok(b) = std::env::var("PIT_TEST_API_BASE") {
         if b.starts_with("http://127.0.0.1:") {
             return Some(b.trim_end_matches('/').to_string());

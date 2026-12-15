@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Tests no longer touch your login Keychain: the end-to-end suite runs on an `e2e` build
+  (`cargo build --release --features e2e`) that keeps keychain items inside the throwaway vault,
+  so running it on a Mac never asks for your password. Release builds are checked not to be e2e
+  builds (ADR-0013).
 - New destinations: AWS Secrets Manager (`aws-secrets`, one JSON secret for the channel or one
   secret per key), AWS Parameter Store (`aws-ssm`, SecureString), Cloudflare Workers
   (`cloudflare`), Netlify (`netlify`), Railway (`railway`), Render (`render`), Supabase Edge

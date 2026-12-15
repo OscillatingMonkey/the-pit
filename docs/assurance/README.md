@@ -63,7 +63,7 @@ reports is fixed or tracked as an [`assurance` issue](https://github.com/Oscilla
 
 ```sh
 cargo test --release                                   # unit tests + crypto vectors
-cargo build --release && PIT_BIN=target/release/pit python3 tests/e2e.py
+cargo build --release --features e2e && PIT_BIN=target/release/pit python3 tests/e2e.py   # e2e build: never touches the login Keychain (ADR-0013)
 cargo audit && cargo deny check
 osv-scanner scan source --lockfile Cargo.lock
 semgrep scan --config p/rust --config p/secrets --exclude-rule rust.lang.security.unsafe-usage.unsafe-usage .

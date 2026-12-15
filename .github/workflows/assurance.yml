@@ -39,8 +39,8 @@ jobs:
         run: |
           eval "$(cargo llvm-cov show-env --export-prefix)"
           cargo llvm-cov clean --workspace
-          cargo build --locked --release
-          cargo test --locked --release
+          cargo build --locked --release --features e2e
+          cargo test --locked --release --features e2e
           python3 -m venv .venv && .venv/bin/pip install --quiet --require-hashes -r tests/requirements.txt
           PIT_BIN="$CARGO_LLVM_COV_TARGET_DIR/release/pit" .venv/bin/python tests/e2e.py
           cargo llvm-cov report --release --html --output-dir out
