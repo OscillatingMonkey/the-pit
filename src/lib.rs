@@ -32,3 +32,4 @@ pub mod totp;
 pub mod ui;
 pub mod values;
 pub mod vault;
+pub mod versions;

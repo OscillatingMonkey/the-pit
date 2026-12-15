@@ -1,0 +1,9 @@
+#!/bin/bash
+# Stand-in for flyctl in tests. A token "tok-NAME" signs in as NAME@fly.test; with no
+# token it is the CLI's own sign-in. `secrets import` records which token pushed.
+case "$1 $2" in
+  "auth whoami") if [ -n "$FLY_API_TOKEN" ]; then echo "${FLY_API_TOKEN#tok-}@fly.test"; else echo "cli-user@fly.test"; fi ;;
+  "secrets import") cat > /dev/null; echo "${FLY_API_TOKEN#tok-}" >> "$FAKE_FLY_LOG" ;;
+  "secrets list") echo "[]" ;;
+  *) exit 1 ;;
+esac

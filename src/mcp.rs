@@ -24,6 +24,11 @@ fn tools() -> Value {
         {"name": "pit_status", "description": "Whether The Pit is unlocked, and what is waiting for approval.", "inputSchema": {"type": "object", "properties": {}}},
         {"name": "pit_list", "description": "Projects, channels, secret names, descriptions, protection, set/empty state and fingerprints, plus destinations. Never values.",
          "inputSchema": {"type": "object", "properties": {"project": {"type": "string"}}}},
+        {"name": "pit_versions", "description": "A secret's current and earlier values (or, with connection, a connection's tokens): version number, fingerprint, when set, length or account. Never values. Restoring one is the person's call: `pit rollback ... --to N` in their terminal.",
+         "inputSchema": {"type": "object", "properties": {
+            "scope": {"type": "string", "description": "global, PROJECT, or PROJECT/CHANNEL"},
+            "name": {"type": "string", "description": "The secret"},
+            "connection": {"type": "string", "description": "A connection name, instead of scope and name"}}}},
         {"name": "pit_needs", "description": "Secrets that are declared but still have no value.", "inputSchema": {"type": "object", "properties": {"project": {"type": "string"}}}},
         {"name": "pit_declare", "description": "Declare a secret a project needs, with a description, and no value. The person fills it in with `pit set`.",
          "inputSchema": {"type": "object", "required": ["scope", "name"], "properties": {
@@ -60,6 +65,14 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
         "pit_status" => mcp("status", json!({}), None),
         "pit_list" => mcp("tree", json!({"project": a("project")}), None),
         "pit_needs" => mcp("needs", json!({"project": a("project")}), None),
+        "pit_versions" => match args.get("connection").and_then(|v| v.as_str()) {
+            Some(c) => mcp("conn.versions", json!({"name": c}), None),
+            None => mcp(
+                "secret.versions",
+                json!({"scope": a("scope"), "name": a("name")}),
+                None,
+            ),
+        },
         "pit_declare" => mcp(
             "secret.declare",
             json!({"scope": a("scope"), "name": a("name"), "description": a("description"), "protection": a("protection")}),

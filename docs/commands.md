@@ -31,7 +31,10 @@ Commands:
   reveal        Show a secret's value (needs approval) [aliases: view, show, get]
   verify        Check a candidate value against a secret without revealing it (works for one-way
                 secrets)
-  rollback      Put a secret's previous value back
+  rollback      Put a secret's previous value back (or an earlier one, or a connection's earlier
+                token)
+  versions      A secret's current and earlier values (or a connection's tokens): fingerprints and
+                dates, never values
   dest          Where a channel's secrets go
   connect       Delegate access to a service so The Pit can push there (vercel, github, fly)
   connections   List connections
@@ -502,9 +505,11 @@ Arguments:
              .pit.toml)
 
 Options:
-      --copy       Copy to the clipboard (cleared automatically) instead of printing
-      --out <OUT>  Write to a file (0600) instead of printing
-  -h, --help       Print help
+      --copy               Copy to the clipboard (cleared automatically) instead of printing
+      --out <OUT>          Write to a file (0600) instead of printing
+      --version <VERSION>  Show an earlier value: a number from `pit versions` (0 is the current
+                           one)
+  -h, --help               Print help
 ```
 
 ## pit verify
@@ -525,16 +530,38 @@ Options:
 ## pit rollback
 
 ```
-Put a secret's previous value back
+Put a secret's previous value back (or an earlier one, or a connection's earlier token)
 
-Usage: pit rollback [ARGS]...
+Usage: pit rollback [OPTIONS] [ARGS]...
 
 Arguments:
   [ARGS]...  [SCOPE] NAME — scope is global, PROJECT or PROJECT/CHANNEL[/CHANNEL…] (defaults to
              .pit.toml)
 
 Options:
-  -h, --help  Print help
+      --to <TO>                  The version to make current, from `pit versions` (default 1, the
+                                 previous value)
+      --connection <CONNECTION>  Roll back this connection's token instead of a secret
+      --skip-verify              Do not check the earlier token with the service first (connections
+                                 only)
+  -h, --help                     Print help
+```
+
+## pit versions
+
+```
+A secret's current and earlier values (or a connection's tokens): fingerprints and dates, never
+values
+
+Usage: pit versions [OPTIONS] [ARGS]...
+
+Arguments:
+  [ARGS]...  [SCOPE] NAME — scope is global, PROJECT or PROJECT/CHANNEL[/CHANNEL…] (defaults to
+             .pit.toml)
+
+Options:
+      --connection <CONNECTION>  List this connection's tokens instead of a secret's values
+  -h, --help                     Print help
 ```
 
 ## pit dest

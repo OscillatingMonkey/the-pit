@@ -101,6 +101,7 @@ fn portable_project(s: &Session, p: &Project) -> Result<Project> {
 
 fn portable_connection(s: &Session, c: &Connection) -> Result<Connection> {
     let mut out = c.clone();
+    out.token_history.clear();
     if let Some(st) = &c.token {
         let v = values::open_stored(&s.keys, &format!("connection:{}", c.name), st)?;
         let mut st2 = st.clone();
@@ -411,6 +412,7 @@ pub fn import_bundle(
         }
     }
     for (n, mut c) in std::mem::take(&mut p.connections) {
+        c.token_history.clear();
         if let Some(st) = c.token.take() {
             if let StoredData::Plain { bytes } = &st.data {
                 c.token = Some(values::store(

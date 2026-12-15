@@ -290,6 +290,17 @@ pub struct Connection {
     pub created: i64,
     #[serde(default)]
     pub verified_at: i64,
+    /// Earlier tokens, newest first, at most five (ADR-0002).
+    #[serde(default)]
+    pub token_history: Vec<KeptToken>,
+}
+
+/// An earlier token of a connection, and the account it verified as.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct KeptToken {
+    pub token: Stored,
+    #[serde(default)]
+    pub account: String,
 }
 
 pub fn valid_name(kind: &str, s: &str) -> Result<()> {

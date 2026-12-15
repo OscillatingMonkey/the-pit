@@ -15,7 +15,7 @@ use crate::model::{
 };
 use crate::protocol::Request;
 use crate::rail::{self, Item};
-use crate::{backup, codes, crypto, importer, resolve, share, totp, values, vault};
+use crate::{backup, codes, crypto, importer, resolve, share, totp, values, vault, versions};
 
 // ---------------------------------------------------------------------------
 // arguments
@@ -95,6 +95,7 @@ const AI_REFUSED: &[&str] = &[
     "backup.diff",
     "secret.verify",
     "secret.rollback",
+    "conn.rollback",
     "project.rm",
     "channel.rm",
     "secret.rm",
@@ -126,6 +127,7 @@ const ALWAYS_APPROVE: &[&str] = &[
     "channel.rm",
     "secret.rm",
     "secret.rollback",
+    "conn.rollback",
     "share.send",
 ];
 
@@ -208,7 +210,18 @@ fn describe(req: &Request) -> String {
             };
             format!("push {pc} to {to}")
         }
-        "secret.reveal" => format!("reveal{name} from {pc}"),
+        "secret.reveal" => match u(req, "version").filter(|v| *v > 0) {
+            Some(v) => format!("reveal version {v} of{name} from {pc}"),
+            None => format!("reveal{name} from {pc}"),
+        },
+        "secret.rollback" => format!(
+            "roll{name} in {pc} back to version {}",
+            u(req, "to").unwrap_or(1)
+        ),
+        "conn.rollback" => format!(
+            "roll connection{name} back to token version {}",
+            u(req, "to").unwrap_or(1)
+        ),
         "share.send" => {
             let to = o(req, "request")
                 .and_then(|r| share::Request::decode(r).ok())
@@ -559,21 +572,24 @@ pub fn dispatch(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value
                 .secrets(&sc)?
                 .get(&name)
                 .ok_or_else(|| Error::NotFound(format!("{name} in {sc}")))?;
-            let v = values::open(&s.keys, sec)?
-                .ok_or_else(|| Error::Invalid(format!("{name} is empty")))?;
+            let version = u(req, "version").unwrap_or(0) as usize;
+            let st = versions::pick(sec, version)?;
+            let v = values::open_stored(&s.keys, &sec.id, st)?;
+            let fp = st.fp.clone();
             let out = json!({
                 "name": name,
                 "value_b64": crypto::b64e(&v),
                 "is_text": std::str::from_utf8(&v).is_ok() && matches!(sec.kind, Kind::Text),
                 "filename": match &sec.kind { Kind::File { filename } => Some(filename.clone()), _ => None },
-                "fp": sec.fingerprint(),
+                "fp": fp,
+                "version": version,
                 "clipboard_secs": s.lib.settings.clipboard_secs,
             });
-            s.audit_strict(
-                "reveal",
-                &caller.actor,
-                json!({"scope": sc.to_string(), "name": name, "fp": sec.fingerprint()}),
-            )?;
+            let mut entry = json!({"scope": sc.to_string(), "name": name, "fp": fp});
+            if version > 0 {
+                entry["version"] = json!(version);
+            }
+            s.audit_strict("reveal", &caller.actor, entry)?;
             Ok(out)
         }
         "secret.verify" => {
@@ -601,23 +617,32 @@ pub fn dispatch(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value
                 .secrets_mut(&sc)?
                 .get_mut(&name)
                 .ok_or_else(|| Error::NotFound(format!("{name} in {sc}")))?;
-            if sec.history.is_empty() {
-                return Err(Error::Invalid(format!("{name} has no earlier value")));
-            }
-            let prev = sec.history.remove(0);
-            let cur = sec.value.replace(prev);
-            if let Some(c) = cur {
-                sec.history.insert(0, c);
-            }
+            let to = u(req, "to").unwrap_or(1) as usize;
+            let replaced = sec.fingerprint().map(String::from);
+            // History is cleared whenever protection changes, so every earlier value is
+            // stored the way the secret is now: no one-way value can surface here.
+            versions::promote(&mut sec.value, &mut sec.history, to, &name)?;
             sec.updated = now();
             let fp = sec.fingerprint().map(String::from);
             s.save()?;
             s.audit(
                 "secret.rollback",
                 &caller.actor,
-                json!({"scope": sc.to_string(), "name": name, "fp": fp}),
+                json!({"scope": sc.to_string(), "name": name, "to": to, "fp": fp, "replaced": replaced}),
             );
-            Ok(json!({"name": name, "fp": fp}))
+            Ok(json!({"name": name, "to": to, "fp": fp, "replaced": replaced}))
+        }
+        "secret.versions" => {
+            let sc = scope(req)?;
+            let name = s_(req, "name")?;
+            let sec = s
+                .lib
+                .secrets(&sc)?
+                .get(&name)
+                .ok_or_else(|| Error::NotFound(format!("{name} in {sc}")))?;
+            let mut out = versions::list_secret(sec);
+            out["scope"] = json!(sc.to_string());
+            Ok(out)
         }
 
         "dest.add" | "dest.edit" => dest_upsert(s, caller, req),
@@ -640,6 +665,16 @@ pub fn dispatch(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value
         }
 
         "conn.add" => conn_add(s, caller, req),
+        "conn.versions" => {
+            let name = s_(req, "name")?;
+            let conn = s
+                .lib
+                .connections
+                .get(&name)
+                .ok_or_else(|| Error::NotFound(format!("connection {name}")))?;
+            Ok(versions::list_connection(conn))
+        }
+        "conn.rollback" => conn_rollback(s, caller, req),
         "conn.verify" => {
             let name = s_(req, "name")?;
             let conn = s
@@ -1450,6 +1485,11 @@ fn conn_add(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value> {
         )?),
         _ => None,
     };
+    let token_history = versions::carried_history(
+        s.lib.connections.get(&name).cloned(),
+        &kind,
+        stored.as_ref().map(|t| t.fp.as_str()),
+    );
     let conn = Connection {
         name: name.clone(),
         kind: kind.clone(),
@@ -1460,6 +1500,7 @@ fn conn_add(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value> {
         config,
         created: now(),
         verified_at: now(),
+        token_history,
     };
     s.lib.connections.insert(name.clone(), conn);
     s.save()?;
@@ -1469,6 +1510,58 @@ fn conn_add(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value> {
         json!({"connection": name, "kind": kind, "mode": mode, "account": account}),
     );
     Ok(json!({"name": name, "kind": kind, "mode": mode, "account": account}))
+}
+
+/// Make an earlier token current, checked with the service first (ADR-0002).
+fn conn_rollback(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value> {
+    let name = s_(req, "name")?;
+    let to = u(req, "to").unwrap_or(1) as usize;
+    let skip_verify = b(req, "skip_verify").unwrap_or(false);
+    let conn = s
+        .lib
+        .connections
+        .get(&name)
+        .cloned()
+        .ok_or_else(|| Error::NotFound(format!("connection {name}")))?;
+    let mut current = versions::current_token(&conn);
+    let replaced = current.as_ref().map(|k| k.token.fp.clone());
+    let mut history = conn.token_history.clone();
+    versions::promote(
+        &mut current,
+        &mut history,
+        to,
+        &format!("connection {name}"),
+    )?;
+    let picked = current.ok_or_else(|| Error::Invalid("nothing to roll back to".into()))?;
+    let account = if skip_verify {
+        picked.account.clone()
+    } else {
+        let t = values::open_stored(&s.keys, &format!("connection:{name}"), &picked.token)?;
+        let t = Zeroizing::new(String::from_utf8_lossy(&t).into_owned());
+        rail::verify_connection(&conn.kind, Some(&t), &conn.config)?
+    };
+    let fp = picked.token.fp.clone();
+    let c = s
+        .lib
+        .connections
+        .get_mut(&name)
+        .ok_or_else(|| Error::NotFound(format!("connection {name}")))?;
+    c.mode = "token".into();
+    c.token = Some(picked.token);
+    c.account = account.clone();
+    c.token_history = history;
+    if !skip_verify {
+        c.verified_at = now();
+    }
+    s.save()?;
+    s.audit(
+        "conn.rollback",
+        &caller.actor,
+        json!({"connection": name, "to": to, "fp": fp, "replaced": replaced, "account": account, "verified": !skip_verify}),
+    );
+    Ok(
+        json!({"name": name, "to": to, "fp": fp, "replaced": replaced, "account": account, "verified": !skip_verify}),
+    )
 }
 
 fn conn_token(s: &Session, conn: &Connection) -> Result<Option<Zeroizing<String>>> {

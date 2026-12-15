@@ -44,6 +44,7 @@ pit mcp-config                              # JSON for other MCP clients
 | `pit_status` | locked/unlocked, pending approvals | — |
 | `pit_list` | projects, channels, secret names, descriptions, protection, set/empty, fingerprints, destinations | — |
 | `pit_needs` | secrets declared but empty | — |
+| `pit_versions` | a secret's current and earlier values (or a connection's tokens): number, fingerprint, when set — never values | — |
 | `pit_declare` | declare a secret (no value) with a description | on protected channels |
 | `pit_generate` | fill an **empty** secret with a random value | on protected channels |
 | `pit_push` | push a channel to its destinations (`dry_run` to preview) | **always** (unless the person ran `pit elevate --ai`) |

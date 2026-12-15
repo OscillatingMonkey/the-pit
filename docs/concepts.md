@@ -71,7 +71,7 @@ Every secret has:
 | **protection** | How it is stored. See below. | `sealed` |
 | **tags** | Labels used to pick secrets for destinations. | `backend`, `web` |
 | **fingerprint** | A short keyed hash. Same value → same fingerprint. Reveals nothing. | `3f9a1c0b77e2` |
-| **history** | The previous five values, for `pit rollback`. | |
+| **history** | The previous five values. `pit versions` lists them by number and fingerprint; `pit rollback --to N` makes one current; `pit reveal --version N` shows one (with approval). `pit history` is something else: it restores the whole library. | |
 
 A name may carry a **variant** after `@`: `AUTH_SECRET@web`. It is delivered as `AUTH_SECRET`.
 Use it when two destinations of one channel need different values under the same name.
@@ -138,6 +138,12 @@ and `fly` you can instead let The Pit borrow the CLI you are already signed in w
 
 A destination uses the connection named after its kind, or `--connection NAME`, or a token kept as a
 channel secret (`--set token_from=VERCEL_TOKEN`).
+
+Running `pit connect` again with the same name replaces the token and keeps the old one: a connection
+remembers its previous five tokens and the account each verified as. `pit versions --connection NAME`
+lists them (fingerprints, never tokens); `pit rollback --connection NAME [--to N]` checks an earlier
+token with the service and puts it back in use. `pit disconnect` drops them all — revoke them at the
+service too.
 
 ## Sessions and approvals
 

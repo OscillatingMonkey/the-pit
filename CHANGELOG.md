@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- A secret's earlier values can be listed and chosen: `pit versions [SCOPE] NAME` shows the current
+  value and the five before it by number, fingerprint, date, length and how each is stored (never
+  the values). `pit rollback NAME --to N` makes any of them current, keeping the rest in order, and
+  `pit reveal NAME --version N` shows one, with approval. AI clients can list versions
+  (`pit_versions`), never reveal or roll back.
+- Connections keep their previous five tokens. Running `pit connect` again no longer loses the old
+  token: `pit versions --connection NAME` lists them with the account each verified as, and
+  `pit rollback --connection NAME [--to N]` checks one with the service and puts it back.
+  `pit disconnect` removes them.
+- `docs/importing.md` pointed to `pit history` for a secret's earlier value; that restores the whole
+  library. It now points to `pit versions` and `pit rollback`.
 - License: AGPL-3.0-only, with a commercial license available for closed-source or hosted use
   ([COMMERCIAL.md](COMMERCIAL.md)). Contributions are accepted under the contributor agreement in
   [CLA.md](CLA.md). Versions up to 0.1.1 stay MIT.
