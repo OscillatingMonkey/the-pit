@@ -11,6 +11,9 @@ the request as the CLI would send it. Everything else goes through `pit`.
 """
 import json, os, shutil, subprocess, sys, tempfile, threading, time
 
+# pit prints UTF-8 (✓, ✗, →); the Windows console default code page cannot print or decode it.
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
 PIT = os.environ.get("PIT_BIN") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "target", "release", "pit.exe")
 SP = tempfile.mkdtemp(prefix="pit-smoke-")
 HOME = os.path.join(SP, "pit-home")
@@ -22,13 +25,13 @@ def check(cond, msg):
     if not cond: sys.exit(1)
 
 def sh(args, stdin=None, ok=True):
-    r = subprocess.run([PIT] + args, input=stdin, capture_output=True, env=env, text=True,
+    r = subprocess.run([PIT] + args, input=stdin, capture_output=True, env=env, text=True, encoding="utf-8", errors="replace",
                        encoding="utf-8", errors="replace", timeout=120)
     if ok and r.returncode != 0:
         print("FAILED:", args, r.stdout, r.stderr); sys.exit(1)
     return r
 
-v = subprocess.run([PIT, "--version"], capture_output=True, text=True).stdout
+v = subprocess.run([PIT, "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace").stdout
 if "(e2e build)" not in v:
     sys.exit("%s was built without --features e2e; it would use the real Credential Manager. "
              "Rebuild with: cargo build --release --features e2e" % PIT)
