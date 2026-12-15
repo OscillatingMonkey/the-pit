@@ -5,8 +5,11 @@ updates:
     schedule:
       interval: weekly
     groups:
+      # Minor and patch updates together; each major update (often an API change, as in the
+      # RustCrypto crates) arrives as its own pull request.
       rust-dependencies:
         patterns: ["*"]
+        update-types: [minor, patch]
   - package-ecosystem: cargo
     directory: /fuzz
     schedule:

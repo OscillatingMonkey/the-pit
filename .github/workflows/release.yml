@@ -22,7 +22,7 @@ jobs:
     strategy:
       matrix:
         include:
-          - os: macos-14
+          - os: macos-15
             platform: macos-arm64
           - os: ubuntu-latest
             platform: linux-x86_64
