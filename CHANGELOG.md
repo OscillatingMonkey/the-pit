@@ -11,6 +11,8 @@
 - A vault written by a newer pit is refused with "upgrade pit" instead of being misread.
   [docs/crypto-migration.md](docs/crypto-migration.md) describes how a future format change would
   migrate, and CI checks its list of every use of a cryptographic crate.
+- Releases are built, tested and published by CI from a pushed tag, including the Homebrew formula
+  (see CONTRIBUTING.md).
 - License: AGPL-3.0-only, with a commercial license available for closed-source or hosted use
   ([COMMERCIAL.md](COMMERCIAL.md)). Contributions are accepted under the contributor agreement in
   [CLA.md](CLA.md). Versions up to 0.1.1 stay MIT.
