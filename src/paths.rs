@@ -5,13 +5,14 @@
 //!   vault/library.sealed     the encrypted library
 //!   vault/history/           the previous generations, encrypted
 //!   log/audit.log            the hash-chained, encrypted audit log
-//!   run/agent.sock           the agent's socket
+//!   run/agent.sock           the agent's socket (Windows: a named pipe, ADR-0014)
 //!   state/                   throttling and agent bookkeeping (no secrets)
 //!   backups/                 default local backup location
 //!   backup.toml              backup targets and schedule (no secrets)
 
 use std::fs;
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -45,6 +46,7 @@ pub fn log_path() -> PathBuf {
 }
 /// Unix socket paths are limited to ~104 bytes. A deep `$PIT_HOME` uses a short
 /// private directory instead, which must be owned by us and mode 0700.
+#[cfg(unix)]
 pub fn socket_path() -> PathBuf {
     let p = home().join("run").join("agent.sock");
     if p.as_os_str().len() < 100 {
@@ -55,9 +57,19 @@ pub fn socket_path() -> PathBuf {
     PathBuf::from(format!("/tmp/the-pit-{uid}-{tag}")).join("agent.sock")
 }
 
+// ADR-0014: on Windows the agent listens on a named pipe, one per user and vault folder.
+// Pipe names are machine-wide, so the transport also checks who serves and who connects.
+#[cfg(windows)]
+pub fn socket_path() -> PathBuf {
+    let sid = crate::win::my_sid().unwrap_or_default();
+    let tag = &crate::crypto::sha256_hex(format!("{sid}\n{}", home().display()).as_bytes())[..32];
+    PathBuf::from(format!(r"\\.\pipe\the-pit-{tag}"))
+}
+
 /// Before talking to a socket, make sure it and its folder belong to us and
 /// nobody else can write to the folder (a socket placed by someone else would
 /// receive our password).
+#[cfg(unix)]
 pub fn verify_socket(sock: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::MetadataExt;
     let uid = unsafe { libc::getuid() };
@@ -82,6 +94,12 @@ pub fn verify_socket(sock: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn check_socket_dir() -> Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
 fn check_socket_dir() -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     let sock = socket_path();
@@ -116,16 +134,43 @@ pub fn backup_config() -> PathBuf {
 }
 
 /// Create a directory (and parents) with mode 0700, and tighten it if it exists.
+/// Windows: an owner-only access list instead of a mode (ADR-0014).
 pub fn private_dir(p: &Path) -> Result<()> {
-    fs::create_dir_all(p)?;
-    fs::set_permissions(p, fs::Permissions::from_mode(0o700))?;
+    #[cfg(unix)]
+    {
+        fs::create_dir_all(p)?;
+        fs::set_permissions(p, fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(windows)]
+    {
+        if !p.exists() {
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            match crate::win::create_private_dir(p) {
+                Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e.into()),
+                _ => {}
+            }
+        }
+        // Rewriting an access list walks everything below it, so only when it is not private.
+        let sid = crate::win::my_sid()?;
+        if sddl_owner_only(&crate::win::sddl_of(p)?, sid).1 {
+            return Ok(());
+        }
+        crate::win::make_private(p, true)?;
+    }
     Ok(())
 }
 
 /// Create a fresh 0700 directory; fails if anything already exists at `p`.
 pub fn new_private_dir(p: &Path) -> Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    fs::DirBuilder::new().mode(0o700).create(p)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(p)?;
+    }
+    #[cfg(windows)]
+    crate::win::create_private_dir(p)?;
     Ok(())
 }
 
@@ -155,15 +200,26 @@ pub fn write_private(path: &Path, data: &[u8]) -> Result<()> {
         crate::crypto::random_id()
     ));
     {
+        #[cfg(unix)]
         let mut f = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(&tmp)?;
+        #[cfg(windows)]
+        let mut f = crate::win::open_private(
+            &tmp,
+            windows_sys::Win32::Storage::FileSystem::CREATE_NEW,
+            false,
+        )?;
         f.write_all(data)?;
         f.sync_all()?;
     }
-    if let Err(e) = fs::rename(&tmp, path) {
+    #[cfg(unix)]
+    let moved = fs::rename(&tmp, path);
+    #[cfg(windows)]
+    let moved = crate::win::replace_file(&tmp, path);
+    if let Err(e) = moved {
         let _ = fs::remove_file(&tmp);
         return Err(e.into());
     }
@@ -175,11 +231,18 @@ pub fn write_private(path: &Path, data: &[u8]) -> Result<()> {
 
 /// Append one line to a 0600 file.
 pub fn append_private(path: &Path, line: &[u8]) -> Result<()> {
+    #[cfg(unix)]
     let mut f = fs::OpenOptions::new()
         .append(true)
         .create(true)
         .mode(0o600)
         .open(path)?;
+    #[cfg(windows)]
+    let mut f = crate::win::open_private(
+        path,
+        windows_sys::Win32::Storage::FileSystem::OPEN_ALWAYS,
+        true,
+    )?;
     f.write_all(line)?;
     f.write_all(b"\n")?;
     f.sync_data()?;
@@ -187,6 +250,7 @@ pub fn append_private(path: &Path, line: &[u8]) -> Result<()> {
 }
 
 /// Refuse to operate if The Pit's home is group/world accessible or not ours.
+#[cfg(unix)]
 pub fn check_home_permissions() -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     let h = home();
@@ -205,6 +269,70 @@ pub fn check_home_permissions() -> Result<()> {
         fs::set_permissions(&h, fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
+}
+
+/// Refuse to operate if The Pit's home is not owned by us; give it back its owner-only
+/// access list if anyone else was added to it (ADR-0014).
+#[cfg(windows)]
+pub fn check_home_permissions() -> Result<()> {
+    let h = home();
+    if !h.exists() {
+        return Ok(());
+    }
+    let (mine, private) = sddl_owner_only(&crate::win::sddl_of(&h)?, crate::win::my_sid()?);
+    if !mine {
+        return Err(Error::Refused(format!(
+            "{} is not owned by you",
+            h.display()
+        )));
+    }
+    if !private {
+        crate::win::make_private(&h, true)?;
+    }
+    Ok(())
+}
+
+/// True when The Pit's home is private: mode 0700 on Unix; on Windows, owned by us with an
+/// access list that grants nobody else anything.
+pub fn home_is_private() -> bool {
+    let h = home();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(&h)
+            .map(|m| m.mode() & 0o077 == 0)
+            .unwrap_or(false)
+    }
+    #[cfg(windows)]
+    {
+        match (crate::win::sddl_of(&h), crate::win::my_sid()) {
+            (Ok(sddl), Ok(sid)) => sddl_owner_only(&sddl, sid) == (true, true),
+            _ => false,
+        }
+    }
+}
+
+/// Reads an owner + access-list SDDL string: (owned by `sid`, protected list whose every
+/// allow entry is for `sid`). Deny entries narrow access, so they are fine.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn sddl_owner_only(sddl: &str, sid: &str) -> (bool, bool) {
+    let owner = sddl
+        .strip_prefix("O:")
+        .and_then(|r| r.split("D:").next())
+        .unwrap_or("");
+    let Some(dacl) = sddl.split_once("D:").map(|(_, d)| d) else {
+        return (owner == sid, false);
+    };
+    let (flags, aces) = dacl.split_at(dacl.find('(').unwrap_or(dacl.len()));
+    let mut private = flags.contains('P');
+    for ace in aces.split(')').filter(|a| !a.is_empty()) {
+        let fields: Vec<&str> = ace.trim_start_matches('(').split(';').collect();
+        let allow = fields.first().map(|t| t.starts_with('A')).unwrap_or(false);
+        if allow && fields.last() != Some(&sid) {
+            private = false;
+        }
+    }
+    (owner == sid, private)
 }
 
 /// True when `p` sits inside a git work tree.
@@ -250,6 +378,14 @@ pub fn self_exe() -> PathBuf {
 }
 
 /// PATH used when The Pit runs vendor CLIs from the agent (launchd gives a minimal PATH).
+/// Windows: the agent starts with the user's own PATH, which is used as it is.
+#[cfg(windows)]
+pub fn tool_path() -> String {
+    std::env::var("PATH").unwrap_or_default()
+}
+
+/// PATH used when The Pit runs vendor CLIs from the agent (launchd gives a minimal PATH).
+#[cfg(unix)]
 pub fn tool_path() -> String {
     let mut parts: Vec<String> = std::env::var("PATH")
         .unwrap_or_default()
@@ -277,4 +413,25 @@ pub fn tool_path() -> String {
         }
     }
     parts.join(":")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sddl_owner_only;
+
+    const ME: &str = "S-1-5-21-1-2-3-1001";
+
+    #[test]
+    fn owner_only_access_lists_are_recognised() {
+        let ok = format!("O:{ME}D:P(A;OICI;FA;;;{ME})");
+        assert_eq!(sddl_owner_only(&ok, ME), (true, true));
+        let ai = format!("O:{ME}D:PAI(A;OICI;FA;;;{ME})(D;;FA;;;WD)");
+        assert_eq!(sddl_owner_only(&ai, ME), (true, true));
+        let inherited = format!("O:{ME}D:AI(A;OICI;FA;;;{ME})");
+        assert_eq!(sddl_owner_only(&inherited, ME), (true, false));
+        let shared = format!("O:{ME}D:P(A;OICI;FA;;;{ME})(A;OICI;FR;;;BU)");
+        assert_eq!(sddl_owner_only(&shared, ME), (true, false));
+        let theirs = "O:S-1-5-21-9-9-9-500D:P(A;;FA;;;S-1-5-21-9-9-9-500)";
+        assert_eq!(sddl_owner_only(theirs, ME), (false, false));
+    }
 }

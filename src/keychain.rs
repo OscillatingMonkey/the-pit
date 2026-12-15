@@ -1,11 +1,11 @@
 //! The operating system's credential store. On macOS, the login Keychain; on
 //! Linux, the freedesktop Secret Service (GNOME Keyring, KWallet, KeePassXC)
-//! when one is running. Holds only the device unlock key, the newest library
+//! when one is running; on Windows, Credential Manager (ADR-0014). Holds only the device unlock key, the newest library
 //! generation, the wrong-guess counter and backup-target credentials.
 
 use zeroize::Zeroizing;
 
-#[cfg(not(all(target_os = "linux", not(feature = "e2e"))))]
+#[cfg(any(feature = "e2e", not(any(target_os = "linux", windows))))]
 use crate::error::Error;
 use crate::error::Result;
 
@@ -69,19 +69,121 @@ pub fn backend() -> Option<&'static str> {
     secret_service::available().then_some("Secret Service")
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux", feature = "e2e")))]
+// ADR-0014: on Windows the same items are generic credentials in Credential Manager, named
+// "dev.thepit/<account>". Windows keeps them encrypted for this user's logon.
+#[cfg(all(windows, not(feature = "e2e")))]
+pub fn set(account: &str, secret: &[u8]) -> Result<()> {
+    wincred::set(account, secret)
+}
+#[cfg(all(windows, not(feature = "e2e")))]
+pub fn get(account: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    wincred::get(account)
+}
+#[cfg(all(windows, not(feature = "e2e")))]
+pub fn delete(account: &str) -> Result<()> {
+    wincred::delete(account)
+}
+#[cfg(all(windows, not(feature = "e2e")))]
+pub fn backend() -> Option<&'static str> {
+    Some("Windows Credential Manager")
+}
+
+#[cfg(all(windows, not(feature = "e2e")))]
+mod wincred {
+    use windows_sys::Win32::Foundation::ERROR_NOT_FOUND;
+    use windows_sys::Win32::Security::Credentials::{
+        CredDeleteW, CredFree, CredReadW, CredWriteW, CREDENTIALW, CRED_MAX_CREDENTIAL_BLOB_SIZE,
+        CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC,
+    };
+    use zeroize::Zeroizing;
+
+    use super::SERVICE;
+    use crate::error::{Error, Result};
+    use crate::win::wide;
+
+    fn target(account: &str) -> Vec<u16> {
+        wide(format!("{SERVICE}/{account}"))
+    }
+
+    fn err() -> Error {
+        Error::Crypto(format!(
+            "Credential Manager: {}",
+            std::io::Error::last_os_error()
+        ))
+    }
+
+    fn not_found() -> bool {
+        std::io::Error::last_os_error().raw_os_error() == Some(ERROR_NOT_FOUND as i32)
+    }
+
+    pub fn set(account: &str, secret: &[u8]) -> Result<()> {
+        if secret.len() > CRED_MAX_CREDENTIAL_BLOB_SIZE as usize {
+            return Err(Error::Invalid(format!(
+                "{account} is too large for Credential Manager ({} bytes, at most {CRED_MAX_CREDENTIAL_BLOB_SIZE})",
+                secret.len()
+            )));
+        }
+        let mut name = target(account);
+        let mut user = wide(account);
+        let cred = CREDENTIALW {
+            Type: CRED_TYPE_GENERIC,
+            TargetName: name.as_mut_ptr(),
+            CredentialBlobSize: secret.len() as u32,
+            CredentialBlob: secret.as_ptr() as *mut u8,
+            Persist: CRED_PERSIST_LOCAL_MACHINE,
+            UserName: user.as_mut_ptr(),
+            ..Default::default()
+        };
+        if unsafe { CredWriteW(&cred, 0) } == 0 {
+            return Err(err());
+        }
+        Ok(())
+    }
+
+    pub fn get(account: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        let mut cred: *mut CREDENTIALW = std::ptr::null_mut();
+        if unsafe { CredReadW(target(account).as_ptr(), CRED_TYPE_GENERIC, 0, &mut cred) } == 0 {
+            return if not_found() { Ok(None) } else { Err(err()) };
+        }
+        unsafe {
+            let c = &*cred;
+            let blob = c.CredentialBlob;
+            let n = c.CredentialBlobSize as usize;
+            let v = if blob.is_null() {
+                Zeroizing::new(Vec::new())
+            } else {
+                let v = Zeroizing::new(std::slice::from_raw_parts(blob, n).to_vec());
+                std::ptr::write_bytes(blob, 0, n);
+                v
+            };
+            CredFree(cred as *const _);
+            Ok(Some(v))
+        }
+    }
+
+    pub fn delete(account: &str) -> Result<()> {
+        if unsafe { CredDeleteW(target(account).as_ptr(), CRED_TYPE_GENERIC, 0) } == 0
+            && !not_found()
+        {
+            return Err(err());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows, feature = "e2e")))]
 pub fn set(_account: &str, _secret: &[u8]) -> Result<()> {
     Err(Error::Invalid("no OS keychain on this platform yet".into()))
 }
-#[cfg(not(any(target_os = "macos", target_os = "linux", feature = "e2e")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows, feature = "e2e")))]
 pub fn get(_account: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
     Ok(None)
 }
-#[cfg(not(any(target_os = "macos", target_os = "linux", feature = "e2e")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows, feature = "e2e")))]
 pub fn delete(_account: &str) -> Result<()> {
     Ok(())
 }
-#[cfg(not(any(target_os = "macos", target_os = "linux", feature = "e2e")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows, feature = "e2e")))]
 pub fn backend() -> Option<&'static str> {
     None
 }

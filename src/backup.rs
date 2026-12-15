@@ -1186,18 +1186,14 @@ impl SyncLock {
             .truncate(false)
             .write(true)
             .open(paths::state_dir().join("backup.lock"))?;
-        use std::os::unix::io::AsRawFd;
-        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
+        f.lock()?;
         Ok(SyncLock(f))
     }
 }
 
 impl Drop for SyncLock {
     fn drop(&mut self) {
-        use std::os::unix::io::AsRawFd;
-        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+        let _ = self.0.unlock();
     }
 }
 

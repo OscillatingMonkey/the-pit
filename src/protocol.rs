@@ -1,9 +1,8 @@
 //! Client ↔ agent protocol: one JSON request and one JSON response per line,
-//! over a Unix socket that only the owning user can open. The agent also
-//! checks the peer's uid on every connection.
+//! over a Unix socket (Windows: a named pipe) that only the owning user can
+//! open. The agent also checks the peer's user on every connection (`transport`).
 
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -12,6 +11,7 @@ use zeroize::Zeroize;
 
 use crate::error::{Error, Result};
 use crate::paths;
+use crate::transport::{self, Stream};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Auth {
@@ -148,10 +148,8 @@ pub fn error_from(body: ErrorBody) -> Error {
     }
 }
 
-fn connect() -> std::io::Result<UnixStream> {
-    let sock = paths::socket_path();
-    paths::verify_socket(&sock)?;
-    UnixStream::connect(sock)
+fn connect() -> std::io::Result<Stream> {
+    transport::connect(&paths::socket_path())
 }
 
 pub fn agent_running() -> bool {
@@ -191,12 +189,23 @@ pub fn ensure_agent() -> Result<()> {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    use std::os::unix::process::CommandExt;
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+    }
+    // ADR-0014: no console window, and its own process group so Ctrl-C in this terminal
+    // does not reach it (what setsid does on Unix).
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW};
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
     }
     cmd.spawn()?;
     let start = Instant::now();

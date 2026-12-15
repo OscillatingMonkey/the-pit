@@ -72,7 +72,7 @@ exchange with someone asks both sides to compare identity keys. AI clients can d
 | Recovery codes | Crockford base32 with a checksum, so typos are caught before any key is derived |
 | GitHub secrets | libsodium sealed boxes (X25519 + XSalsa20-Poly1305), as GitHub requires |
 | Shared secrets | `crypto_box` (X25519 + XSalsa20-Poly1305) to a one-time window key, inside a sealed box to the recipient's identity |
-| Transport | HTTPS only (rustls, Mozilla roots), no redirects; local IPC over a Unix socket |
+| Transport | HTTPS only (rustls, Mozilla roots), no redirects; local IPC over a Unix socket (Windows: a named pipe) |
 | Passwords | NIST SP 800-63B: length over composition rules; screened for guessability (zxcvbn); ≥ 12 characters and ≥ 10¹² estimated guesses |
 | Implementations | RustCrypto crates (`argon2`, `chacha20poly1305`, `hkdf`, `hmac`, `sha2`, `crypto_box`) — no hand-rolled primitives |
 
@@ -123,6 +123,19 @@ exchange with someone asks both sides to compare identity keys. AI clients can d
   no unprotected channel writing to a protected channel's address, no Vercel production target from an
   unprotected channel. Destination settings can only be filled from `plain` secrets, so a sealed value
   never ends up in an address, a log line or an AI client's view.
+
+## On Windows
+
+The design is the same; these mechanisms stand in for the Unix ones (ADR-0014):
+
+| | macOS / Linux | Windows |
+|---|---|---|
+| Private files and folders | modes `0700` / `0600`, `0077` umask | an access list with one entry, full control for your user, not inherited from above; files are created with it and replaced with an atomic move. `pit` refuses a vault folder owned by someone else, and puts the owner-only list back if anyone was added |
+| Client ↔ agent | Unix socket `0600` in a `0700` folder; the agent checks the peer's uid | named pipe `\\.\pipe\the-pit-<hash of your SID and vault folder>` whose access list admits only your user, refusing remote clients. The agent checks each client's user SID; the client checks that the process serving the pipe runs as you before sending anything, and lets the agent identify it but never act as it |
+| OS keyring | macOS Keychain / Secret Service | Windows Credential Manager (generic credentials named `dev.thepit/<item>`) |
+| Login service | launchd / systemd user unit | a Task Scheduler task for your user, run in your logon session with least privilege |
+| Second factor | Touch ID or authenticator code | authenticator code only (`pit mfa totp`); no Touch ID and no quick unlock — Windows Hello is not supported |
+| Core dumps, debuggers | no core dumps; the agent refuses debuggers (macOS) or is not dumpable (Linux) | no equivalent is set: Windows writes no crash dumps unless configured to, and a process running as you can read the agent's memory |
 
 ## Malicious code running as you
 

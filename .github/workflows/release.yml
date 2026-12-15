@@ -10,6 +10,7 @@
 #
 # Anyone can verify a download:
 #   gh attestation verify pit-<version>-<platform>.tar.gz --repo OscillatingMonkey/the-pit
+#   (Windows: pit-<version>-windows-x86_64.zip, ADR-0014)
 name: Release
 
 on:
@@ -90,6 +91,8 @@ jobs:
             platform: macos-arm64
           - os: ubuntu-latest
             platform: linux-x86_64
+          - os: windows-latest
+            platform: windows-x86_64
     permissions:
       contents: write
       id-token: write
@@ -103,16 +106,27 @@ jobs:
         with:
           tool: cargo-cyclonedx
       - name: Build
+        shell: bash
         run: |
           cargo build --locked --release
+          bin=target/release/pit
+          [ "$RUNNER_OS" = "Windows" ] && bin=target/release/pit.exe
           # ADR-0013: a shipped binary must use the real keychain and carry no test hooks.
-          if target/release/pit --version | grep -q "e2e build"; then echo "::error::release binary was built with the e2e feature"; exit 1; fi
+          if "$bin" --version | grep -q "e2e build"; then echo "::error::release binary was built with the e2e feature"; exit 1; fi
           name="pit-${TAG#v}-${{ matrix.platform }}"
-          mkdir "$name" && cp target/release/pit LICENSE README.md "$name/"
-          tar czf "$name.tar.gz" "$name"
-          shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+          mkdir "$name" && cp "$bin" LICENSE README.md "$name/"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            # ADR-0014: a zip with pit.exe for Windows.
+            asset="$name.zip"
+            7z a -tzip "$asset" "$name" > /dev/null
+            sha256sum "$asset" > "$asset.sha256"
+          else
+            asset="$name.tar.gz"
+            tar czf "$asset" "$name"
+            shasum -a 256 "$asset" > "$asset.sha256"
+          fi
           cargo cyclonedx --format json --override-filename "pit-${TAG#v}" && mv "pit-${TAG#v}.json" "pit-${TAG#v}.cdx.json"
-          echo "ASSET=$name.tar.gz" >> "$GITHUB_ENV"
+          echo "ASSET=$asset" >> "$GITHUB_ENV"
           echo "SBOM=pit-${TAG#v}.cdx.json" >> "$GITHUB_ENV"
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
@@ -122,6 +136,7 @@ jobs:
           subject-path: ${{ env.ASSET }}
           sbom-path: ${{ env.SBOM }}
       - name: Upload to the draft release
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           PLATFORM: ${{ matrix.platform }}
