@@ -90,6 +90,13 @@ pub struct Settings {
     /// backup target's name, or `dir:PATH`, `ssh:USER@HOST:PATH`, `rclone:REMOTE:PATH`.
     #[serde(default)]
     pub team_target: String,
+    /// A machine following this vault (`pit follow`) checks for a newer snapshot this often.
+    #[serde(default = "follow_interval")]
+    pub follow_interval_secs: u64,
+}
+
+fn follow_interval() -> u64 {
+    crate::follow::DEFAULT_INTERVAL_SECS
 }
 
 fn approval_window() -> u64 {
@@ -108,6 +115,7 @@ impl Default for Settings {
             run_needs_approval: true,
             approval_window_secs: approval_window(),
             team_target: String::new(),
+            follow_interval_secs: follow_interval(),
         }
     }
 }

@@ -382,11 +382,11 @@ by the kernel's peer credentials for the socket (`harden.rs` `peer`).
 | V16.3.3 | 2 | Log documented security events and bypass attempts | Partly met | Changes to policy, factors, settings, connections and destinations are logged; rejected input and throttled requests are not. **Close:** as V16.3.2. |
 | V16.3.4 | 2 | Log unexpected errors and control failures (e.g. TLS) | Partly met | Push failures, including network and TLS errors, are logged per destination (`ops.rs` `push`); backup failures are kept in the sync state (`backup.rs`). Agent-internal errors are not logged. **Close:** log internal errors without values. |
 | V16.4.1 | 2 | Encode log data against injection | Met | Entries are serialized as JSON and encrypted (`audit.rs` `record`). |
-| V16.4.2 | 2 | Logs protected from unauthorized access and modification | Met | Each entry is encrypted, chained by SHA-256 and anchored by a sealed record plus a counter in the library; `pit log` reports the first altered, removed or cut-off entry (`audit.rs` `read`). Files are owner-only. The library's rollback check uses the macOS keychain, so on Linux it is weaker (see gaps). |
+| V16.4.2 | 2 | Logs protected from unauthorized access and modification | Met | Each entry is encrypted, chained by SHA-256 and anchored by a sealed record plus a counter in the library; `pit log` reports the first altered, removed or cut-off entry (`audit.rs` `read`). Files are owner-only. The library's rollback check uses the OS keyring (macOS Keychain, or the Secret Service on Linux, ADR-0007), so on Linux without a Secret Service it is weaker (see gaps). |
 | V16.4.3 | 2 | Logs sent to a separate system | Partly met | Copies of the log leave the machine inside every encrypted snapshot sent to backup targets (`backup.rs`), but there is no separate system for analysis or alerting. **Close:** an optional export of log entries (without values) to a system the owner chooses. |
 | V16.5.1 | 2 | Generic error messages; no internal data | Met | Authentication failures return `access denied` with no detail (`error.rs`); errors never contain values (`rail/http.rs` `api_error`). |
 | V16.5.2 | 2 | Operate securely when external resources fail | Met | Each destination fails on its own (`ops.rs` `push`); backups retry with back-off (`agent.rs` `backup_watch`); timeouts on every outside call. |
-| V16.5.3 | 2 | Fail securely; no fail-open | Partly met | Approval and decryption failures deny (`agent.rs` `gate`, `crypto.rs` `open`); a failed operation restores the library; operations that hand out values fail when their audit entry cannot be written (`Session::audit_strict`). The throttle count is kept in a file, the OS keychain and process memory, highest wins (`agent.rs` `throttle_load`); on Linux there is no keychain, so only the file and process memory hold it. **Close:** an integrity-protected store for the throttle count on Linux as well. |
+| V16.5.3 | 2 | Fail securely; no fail-open | Partly met | Approval and decryption failures deny (`agent.rs` `gate`, `crypto.rs` `open`); a failed operation restores the library; operations that hand out values fail when their audit entry cannot be written (`Session::audit_strict`). The throttle count is kept in a file, the OS keychain and process memory, highest wins (`agent.rs` `throttle_load`); on Linux the keychain copy is the Secret Service when one runs (ADR-0007); without one, only the file and process memory hold it. **Close:** run a Secret Service on Linux machines that hold a vault. |
 | V16.5.4 | 3 | Last-resort handler for unhandled errors | Partly met | Release builds abort on panic (`Cargo.toml`), which ends the session and so fails closed, but the error is not recorded and the agent stops. **Close:** catch panics per connection, log them, and keep the agent running or lock cleanly. |
 
 ---
@@ -427,7 +427,7 @@ Ordered roughly by how much each would raise assurance. IDs are the ASVS 5.0.0 r
 15. Write a key-management lifecycle, a full key inventory and a post-quantum migration plan; add a CI
     check for new cryptography uses. (V11.1.1–V11.1.4)
 16. Enable certificate revocation checking, and ECH when the HTTP stack supports it. (V12.1.4, V12.1.5)
-17. Rollback detection depends on the macOS keychain; Linux needs an equivalent outside the vault folder.
+17. Rollback detection depends on the OS keyring; Linux has it through the Secret Service (ADR-0007), but a headless Linux machine without one has none.
     (V16.4.2 note)
 
 **Robustness and supply chain**

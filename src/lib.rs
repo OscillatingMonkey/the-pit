@@ -14,6 +14,7 @@ pub mod crypto;
 pub mod deploy;
 pub mod drift;
 pub mod error;
+pub mod follow;
 pub mod harden;
 pub mod importer;
 pub mod keychain;

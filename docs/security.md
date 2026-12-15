@@ -12,7 +12,7 @@ once per **slot**, and any one slot opens the vault:
 | --- | --- | --- |
 | password | Argon2id(your password) | every day |
 | recovery | your recovery code (256 random bits) | forgotten password; also resets factors |
-| device | a random key in the macOS Keychain, which the agent uses only after Touch ID confirms you | quick unlock |
+| device | a random key in the macOS Keychain, which the agent uses only after Touch ID confirms you | quick unlock (macOS only) |
 
 On top of the slots, a **second factor** is enforced after the password: Touch ID, or an RFC 6238
 authenticator code. Quick unlock (Touch ID alone) is only accepted if the password itself was used
@@ -106,8 +106,10 @@ exchange with someone asks both sides to compare identity keys. AI clients can d
 - **Tamper-evident audit log.** Every entry is encrypted and chained to the previous one by SHA-256,
   and a sealed anchor plus a counter inside the library record the newest entry. `pit log` verifies
   the chain and reports the first altered, removed or cut-off entry.
-- **No silent rollback.** The newest library generation is recorded in the Keychain, outside the vault
-  folder; an older library file swapped in is refused (a deliberate `pit backup restore` resets it).
+- **No silent rollback.** The newest library generation is recorded in the OS keyring (the macOS
+  Keychain, or the Secret Service on Linux), outside the vault folder; an older library file swapped
+  in is refused (a deliberate `pit backup restore` resets it). A Linux machine with no Secret Service
+  has no such record; `pit doctor` says so.
 - **Bundles are untrusted input.** Imported names are validated, and a bundle's destinations and
   connections — where secrets get pushed — are only taken with `--with-destinations`.
 - **AI clients get no values.** The MCP server has no tool that returns one, and the agent refuses

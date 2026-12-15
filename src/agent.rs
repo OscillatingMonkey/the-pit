@@ -258,6 +258,10 @@ pub fn run(foreground: bool) -> Result<()> {
     }
 
     std::thread::spawn(backup_watch);
+    {
+        let st = state.clone();
+        std::thread::spawn(move || follow_watch(st));
+    }
 
     let me = unsafe { libc::getuid() };
     for conn in listener.incoming() {
@@ -386,6 +390,7 @@ const OPEN_OPS: &[&str] = &[
     "lock",
     "shutdown",
     "approvals",
+    "follow.apply",
 ];
 
 /// What shell and console completion may ask for: names, never values.
@@ -430,6 +435,7 @@ fn handle(state: &Shared, caller: &Caller, req: Request) -> Result<Value> {
         "status" => status(state),
         "init" => init(state, caller, &req),
         "unlock" => unlock(state, caller, &req),
+        "follow.apply" => follow_apply(state, caller, &req),
         "lock" | "shutdown" => {
             let mut g = state.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(s) = g.session.take() {
@@ -482,6 +488,7 @@ fn handle(state: &Shared, caller: &Caller, req: Request) -> Result<Value> {
             Ok(json!({"approved": ticket}))
         }
         _ => {
+            ops::read_only(&req)?;
             if let Some(reason) = ops::needs_approval(state, caller, &req)? {
                 gate(state, caller, &req, &reason, false)?;
             }
@@ -512,6 +519,9 @@ fn status(state: &Shared) -> Result<Value> {
     if let Some(h) = &header {
         v["vault_id"] = json!(h.vault_id);
         v["quick_unlock"] = json!(h.has("device"));
+    }
+    if let Some(f) = crate::follow::load() {
+        v["following"] = json!({"target": f.label, "generation": f.generation, "updated": f.updated, "checked": f.checked, "error": f.error});
     }
     if let Some(s) = g.session.as_ref().filter(|s| !s.expired()) {
         let now = Instant::now();
@@ -668,6 +678,7 @@ fn unlock(state: &Shared, caller: &Caller, req: &Request) -> Result<Value> {
     let mut keys = Keys::from(vmk);
     let (mut lib, generation) = vault::load_library(&header, &keys)?;
     keys.adopt(&lib)?;
+    vault::record_generation(&header, generation);
 
     match method {
         "touchid" => {
@@ -712,6 +723,7 @@ fn unlock(state: &Shared, caller: &Caller, req: &Request) -> Result<Value> {
         .as_secs();
     let recovery = method == "recovery";
     state.lock().unwrap_or_else(|p| p.into_inner()).session = Some(session);
+    FOLLOW_NOW.store(true, Ordering::SeqCst);
     Ok(json!({"unlocked": true, "expires_in": expires_in, "must_reset_password": recovery}))
 }
 
@@ -999,4 +1011,115 @@ fn backup_watch() {
             failures += 1;
         }
     }
+}
+
+/// Set at unlock so a following vault checks its target straight away.
+static FOLLOW_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// ADR-0008: a following vault checks its target when the agent starts, after
+/// each unlock and every `follow_interval_secs`. As with backups, a separate
+/// `pit follow --now` process reads the target and hands any newer snapshot
+/// back through `follow.apply`, so ssh and rclone never run inside the agent.
+fn follow_watch(state: Shared) {
+    let mut last: Option<Instant> = None;
+    loop {
+        std::thread::sleep(Duration::from_secs(5));
+        let Some(f) = crate::follow::load() else {
+            continue;
+        };
+        let interval = state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .session
+            .as_ref()
+            .map(|s| s.lib.settings.follow_interval_secs)
+            .unwrap_or(f.interval_secs)
+            .clamp(60, 86400);
+        let unlocked_now = FOLLOW_NOW.swap(false, Ordering::SeqCst);
+        if !unlocked_now && last.is_some_and(|t| t.elapsed() < Duration::from_secs(interval)) {
+            continue;
+        }
+        last = Some(Instant::now());
+        let _ = std::process::Command::new(paths::self_exe())
+            .args(["follow", "--now", "--quiet"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+}
+
+/// Record a check of the followed target and apply the snapshot it found, if
+/// its library generation is newer than the one applied last (ADR-0008).
+fn follow_apply(state: &Shared, caller: &Caller, req: &Request) -> Result<Value> {
+    if caller.client == "mcp" {
+        return Err(Error::Refused(
+            "`follow.apply` is not available to AI clients".into(),
+        ));
+    }
+    let mut f = crate::follow::load().ok_or_else(|| {
+        Error::NotFound("this vault is not following anything — `pit follow TARGET`".into())
+    })?;
+    f.checked = now();
+    f.error = arg_str(req, "error").map(String::from);
+    let mut g = state.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(s) = g.session.as_ref() {
+        f.interval_secs = s.lib.settings.follow_interval_secs;
+    }
+    let mut applied = false;
+    if let Some(b64) = arg_str(req, "snapshot_b64") {
+        let snap = crate::backup::inspect_snapshot(&crypto::b64d(b64)?)?;
+        if snap.vault_id != f.vault_id {
+            crate::follow::save(&f)?;
+            return Err(Error::Refused(
+                "that snapshot is of a different vault; not applied".into(),
+            ));
+        }
+        let lib_bytes = snap.file("vault/library.sealed")?;
+        let generation = vault::generation_of(&lib_bytes);
+        if generation < f.generation {
+            crate::follow::save(&f)?;
+            return Err(Error::Refused(format!(
+                "that snapshot holds generation {generation}, older than generation {} already applied; not applied",
+                f.generation
+            )));
+        }
+        if generation > f.generation {
+            crate::backup::install_snapshot(&snap)?;
+            // The session stays open on the new library if its keys still open it.
+            let reopened = match g.session.as_ref() {
+                Some(s) => vault::open_library_bytes(&snap.vault_id, &s.keys, &lib_bytes)
+                    .ok()
+                    .zip(Header::load().ok()),
+                None => None,
+            };
+            match reopened {
+                Some(((lib, _), header)) => {
+                    let s = g.session.as_mut().expect("checked above");
+                    vault::record_generation(&header, generation);
+                    s.header = header;
+                    s.lib = lib;
+                    s.generation = generation;
+                    s.audit(
+                        "follow.apply",
+                        "agent",
+                        json!({"target": f.label, "generation": generation}),
+                    );
+                }
+                None => {
+                    if let Some(s) = g.session.take() {
+                        s.audit("lock", "agent", json!({"reason": "follow: keys changed"}));
+                    }
+                }
+            }
+            f.generation = generation;
+            f.snapshot = arg_str(req, "name").unwrap_or_default().to_string();
+            f.updated = now();
+            applied = true;
+        }
+    }
+    crate::follow::save(&f)?;
+    Ok(
+        json!({"applied": applied, "generation": f.generation, "target": f.label, "unlocked": g.session.is_some()}),
+    )
 }

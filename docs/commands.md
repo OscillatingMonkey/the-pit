@@ -45,6 +45,7 @@ Commands:
   link          Link the current folder to a project/channel (writes .pit.toml, no secrets)
   log           The audit log: every push, reveal, unlock and change
   backup        Backups, bundles and remote backup targets
+  follow        Keep this vault a read-only copy of another machine's, updated from its backups
   seal          Encrypt any file with a passphrase
   unseal        Decrypt a file made by `pit seal`
   recovery      Recovery code: rotate it, or split it into shares
@@ -1159,6 +1160,24 @@ Arguments:
   <FILE>  A .pitvault snapshot or .pitbundle
 
 Options:
+  -h, --help  Print help
+```
+
+## pit follow
+
+```
+Keep this vault a read-only copy of another machine's, updated from its backups
+
+Usage: pit follow [OPTIONS] [TARGET]
+
+Arguments:
+  [TARGET]  The main machine's backup target: dir:PATH, ssh:USER@HOST:PATH, rclone:REMOTE:PATH or a
+            target name. Omitted: show what this vault follows
+
+Options:
+      --now   Check the target now and apply a newer snapshot
+      --off   Stop following: this vault becomes independent and takes changes again (needs
+              approval)
   -h, --help  Print help
 ```
 

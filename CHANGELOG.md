@@ -82,6 +82,16 @@
 - A push preview (`--dry-run`, and the preview `pit push` shows before asking) no longer needs
   approval, so a push to a protected channel asks once instead of twice.
 - On Linux, `pit log` now names the program that ran `pit`.
+- Linux uses the OS keyring: with GNOME Keyring, KWallet or KeePassXC running, the Secret Service
+  holds what the macOS Keychain holds, so Linux gets rollback detection (an older library file put
+  back is refused), S3 backup targets and a persistent copy of the wrong-guess counter. Without one
+  (a headless server) nothing changes. `pit doctor` says which you have. Existing vaults pick it up
+  at their next unlock.
+- A second machine can follow your vault: `pit follow dir:PATH` (or `ssh:…`, `rclone:…`, a target
+  name) restores the newest backup there and keeps applying newer ones, every 15 minutes
+  (`pit settings follow_interval_secs`) and at unlock; `pit follow --now` checks at once. The
+  follower is read-only: changes are made on the main machine, or after `pit follow --off`. It
+  never goes back to an older backup. `pit status` shows what it follows and when it last updated.
 
 ## 0.1.1 — 2026-10-15
 

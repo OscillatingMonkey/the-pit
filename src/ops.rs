@@ -111,6 +111,7 @@ const AI_REFUSED: &[&str] = &[
     "channel.unshare",
     "team.pull",
     "rekey",
+    "follow.off",
 ];
 
 const ALWAYS_APPROVE: &[&str] = &[
@@ -140,7 +141,49 @@ const ALWAYS_APPROVE: &[&str] = &[
     "channel.share",
     "channel.unshare",
     "rekey",
+    "follow.off",
 ];
+
+/// ADR-0008: what a vault that follows another machine (`pit follow`) still
+/// runs. These change nothing in the library; every other operation is refused
+/// there by `read_only`, so a new operation stays refused until it is listed.
+const FOLLOWER_OPS: &[&str] = &[
+    "tree",
+    "needs",
+    "identity",
+    "elevate",
+    "unelevate",
+    "secret.reveal",
+    "secret.verify",
+    "push",
+    "remote",
+    "run.env",
+    "log",
+    "bundle.export",
+    "emergency.export",
+    "settings.get",
+    "history.list",
+    "backup.diff",
+    "share.pending",
+    "share.check",
+    "contact.list",
+    "follow.off",
+    "secret.versions",
+    "conn.versions",
+    "secret.info",
+    "due",
+];
+
+/// Refuses every change on a following vault (ADR-0008). Runs before approval
+/// and dispatch for every operation that needs an open session.
+pub fn read_only(req: &Request) -> Result<()> {
+    match crate::follow::load() {
+        Some(f) if !FOLLOWER_OPS.contains(&req.op.as_str()) => {
+            Err(crate::follow::refusal(&f.label))
+        }
+        _ => Ok(()),
+    }
+}
 
 /// A scope is protected if a protected channel can see what is in it: the
 /// channel itself, a channel or project a protected channel inherits from, or
@@ -922,6 +965,7 @@ pub fn dispatch(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value
                         return Err(e);
                     }
                 }
+                "follow_interval_secs" => st.follow_interval_secs = num()?.clamp(60, 86400),
                 _ => return invalid(format!("unknown setting {key}")),
             }
             s.save()?;
@@ -1037,6 +1081,13 @@ pub fn dispatch(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value
                 );
             }
             Ok(report)
+        }
+        "follow.off" => {
+            let f = crate::follow::load()
+                .ok_or_else(|| Error::NotFound("this vault is not following anything".into()))?;
+            crate::follow::remove()?;
+            s.audit("follow.off", &caller.actor, json!({"target": f.label}));
+            Ok(json!({"following": false, "target": f.label}))
         }
         op => Err(Error::Invalid(format!("unknown operation {op}"))),
     }
@@ -1954,7 +2005,9 @@ fn push(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value> {
     if bundled {
         s.lib.bundle_seq = seq;
     }
-    if bundled || recorded {
+    // A following vault is replaced by the main machine's snapshots (ADR-0008), so it keeps no
+    // push records of its own.
+    if (bundled || recorded) && crate::follow::load().is_none() {
         s.save()?;
     }
     Ok(json!({"project": project, "channel": channel, "dry_run": dry, "results": results}))

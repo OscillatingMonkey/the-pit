@@ -207,6 +207,8 @@ pub enum Cmd {
     /// Backups, bundles and remote backup targets.
     #[command(subcommand)]
     Backup(BackupCmd),
+    /// Keep this vault a read-only copy of another machine's, updated from its backups.
+    Follow(FollowArgs),
     /// Encrypt any file with a passphrase.
     Seal {
         /// The file to encrypt.
@@ -440,6 +442,21 @@ pub struct ReceiveArgs {
     /// Close a receive window now (by id), or all of them.
     #[arg(long, num_args = 0..=1, default_missing_value = "")]
     cancel: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct FollowArgs {
+    /// The main machine's backup target: dir:PATH, ssh:USER@HOST:PATH, rclone:REMOTE:PATH or a target name. Omitted: show what this vault follows.
+    #[arg(conflicts_with_all = ["now", "off"])]
+    target: Option<String>,
+    /// Check the target now and apply a newer snapshot.
+    #[arg(long, conflicts_with = "off")]
+    now: bool,
+    /// Stop following: this vault becomes independent and takes changes again (needs approval).
+    #[arg(long)]
+    off: bool,
+    #[arg(long, hide = true)]
+    quiet: bool,
 }
 
 #[derive(Args, Debug)]
@@ -1703,6 +1720,7 @@ pub fn run(cli: Cli) -> Result<i32> {
         }
         Cmd::Service { action } => service::cmd(&action)?,
         Cmd::Doctor => return doctor(),
+        Cmd::Follow(a) => return follow(a),
         Cmd::Mcp => crate::mcp::serve()?,
         Cmd::McpConfig => {
             let exe = paths::self_exe();
@@ -1925,6 +1943,9 @@ fn status() -> Result<()> {
         );
     } else {
         println!("locked — `pit unlock`");
+    }
+    if let Some(f) = r.get("following").filter(|f| f.is_object()) {
+        println!("  {}", following_line(f));
     }
     let pending = r["pending_approvals"].as_u64().unwrap_or(0);
     if pending > 0 {
@@ -4057,6 +4078,160 @@ fn import_secret_pit(dir: &Path, map: Option<&Path>, dry: bool) -> Result<()> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// following another machine's vault (ADR-0008)
+
+fn following_line(f: &Value) -> String {
+    format!(
+        "following {}, updated {} (generation {}){}",
+        f["target"].as_str().unwrap_or(""),
+        crate::model::fmt_time(f["updated"].as_i64().unwrap_or(0)),
+        f["generation"],
+        f["error"]
+            .as_str()
+            .map(|e| format!(" — last check failed: {e}"))
+            .unwrap_or_default()
+    )
+}
+
+fn follow(a: FollowArgs) -> Result<i32> {
+    if a.off {
+        let r = call("follow.off", json!({}))?;
+        ui::ok(&format!(
+            "stopped following {} — this vault is independent now; changes made here stay here",
+            r["target"].as_str().unwrap_or("")
+        ));
+        return Ok(0);
+    }
+    if a.now {
+        return follow_now(a.quiet);
+    }
+    let Some(spec) = a.target else {
+        match crate::follow::load() {
+            Some(f) => println!(
+                "{}",
+                following_line(
+                    &json!({"target": f.label, "updated": f.updated, "generation": f.generation, "error": f.error})
+                )
+            ),
+            None => {
+                ui::note("this vault follows nothing — `pit follow TARGET` on a second machine")
+            }
+        }
+        return Ok(0);
+    };
+    if let Some(f) = crate::follow::load() {
+        return Err(Error::Exists(format!(
+            "this vault already follows {} — `pit follow --off` first",
+            f.label
+        )));
+    }
+    let target = backup_targets(Some(&spec))?.remove(0);
+    let names = backup::list(&target)?;
+    let here = crate::vault::Header::load().ok();
+    let name = match &here {
+        Some(h) => crate::follow::newest(&names, &h.vault_id).map(|(n, _)| n),
+        None => crate::follow::newest_any(&names),
+    }
+    .ok_or_else(|| {
+        Error::NotFound(format!(
+            "a backup of {} at {spec}",
+            if here.is_some() {
+                "this vault"
+            } else {
+                "a vault"
+            }
+        ))
+    })?;
+    let data = backup::fetch(&target, &name)?;
+    let snap = backup::inspect_snapshot(&data)?;
+    if let Some(h) = &here {
+        if h.vault_id != snap.vault_id {
+            return invalid("this computer already has a different vault — follow from a fresh PIT_HOME, or `pit emergency destroy` this one first");
+        }
+        if !tty() {
+            return invalid(
+                "following replaces the vault here, so it needs a person at a terminal",
+            );
+        }
+        if !confirm("Replace the vault here with the newest backup and follow it? (the current one is saved first)")? {
+            return Ok(1);
+        }
+    }
+    if protocol::agent_running() {
+        let _ = protocol::call("cli", "shutdown", json!({}), None);
+    }
+    if let Some(p) = backup::restore_snapshot(&data)? {
+        ui::note(&format!("the previous vault was saved to {}", p.display()));
+    }
+    let generation = crate::vault::generation_of(&snap.file("vault/library.sealed")?);
+    crate::follow::save(&crate::follow::State {
+        label: spec.clone(),
+        target,
+        vault_id: snap.vault_id.clone(),
+        generation,
+        snapshot: name,
+        updated: crate::model::now(),
+        checked: crate::model::now(),
+        error: None,
+        interval_secs: crate::follow::DEFAULT_INTERVAL_SECS,
+    })?;
+    ui::ok(&format!(
+        "following {spec} — generation {generation}, taken {}; this vault is read-only",
+        crate::model::fmt_time(snap.created)
+    ));
+    ui::note("unlock it with the password (or recovery code) current on the main machine. It checks for changes every 15 min and at unlock; `pit follow --now` checks now");
+    Ok(0)
+}
+
+/// Read the followed target and hand the agent a newer snapshot, if any. Run by
+/// the agent on its schedule (with --quiet) and by `pit follow --now`.
+fn follow_now(quiet: bool) -> Result<i32> {
+    let f = crate::follow::load().ok_or_else(|| {
+        Error::NotFound("this vault is not following anything — `pit follow TARGET`".into())
+    })?;
+    let found = backup::list(&f.target).and_then(|names| {
+        match crate::follow::newest(&names, &f.vault_id) {
+            Some((n, g)) if g > f.generation => backup::fetch(&f.target, &n).map(|d| Some((n, d))),
+            Some((_, g)) if g < f.generation => Err(Error::Refused(format!(
+                "its newest backup holds generation {g}, older than generation {} applied here. If the main machine restored a backup, `pit follow --off` and `pit follow {}` start over from it",
+                f.generation, f.label
+            ))),
+            _ => Ok(None),
+        }
+    });
+    let args = match &found {
+        Ok(Some((name, data))) => json!({"snapshot_b64": crypto::b64e(data), "name": name}),
+        Ok(None) => json!({}),
+        Err(e) => json!({"error": e.to_string()}),
+    };
+    let r = protocol::call("cli", "follow.apply", args, None)?;
+    if let Err(e) = found {
+        return Err(match e {
+            Error::Refused(m) => Error::Refused(format!("{}: {m}", f.label)),
+            e => Error::Invalid(format!("could not read {}: {e}", f.label)),
+        });
+    }
+    if quiet {
+        return Ok(0);
+    }
+    if r["applied"] == json!(true) {
+        ui::ok(&format!(
+            "updated to generation {} from {}",
+            r["generation"], f.label
+        ));
+        if r["unlocked"] != json!(true) {
+            ui::note("unlock with the password current on the main machine");
+        }
+    } else {
+        ui::ok(&format!(
+            "up to date with {} (generation {})",
+            f.label, r["generation"]
+        ));
+    }
+    Ok(0)
+}
+
 fn doctor() -> Result<i32> {
     let mut bad = 0;
     let mut check = |ok: bool, good: &str, badmsg: &str| {
@@ -4120,6 +4295,13 @@ fn doctor() -> Result<i32> {
             }
         }
     }
+    // ADR-0007: say where rollback detection, S3 keys and the throttle copy live.
+    let keyring = crate::keychain::backend();
+    check(
+        keyring.is_some(),
+        &format!("keyring: {}", keyring.unwrap_or_default()),
+        "keyring: none (no Secret Service found) — rollback detection, S3 backup keys and the wrong-guess copy need GNOME Keyring, KWallet or KeePassXC in this login session",
+    );
     let cfg = backup::Config::load().unwrap_or_default();
     check(
         !cfg.targets.is_empty(),
