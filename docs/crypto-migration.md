@@ -14,7 +14,7 @@ document covers changing *how* things are encrypted, not *which key* encrypts th
 | `the-pit/value\|ID`, `the-pit/log\|…` | AAD of sealed values and log lines | Binding of each record to its place |
 | `LIBRARY_VERSION` (`model.rs`, now 1) | `version` inside the decrypted library | The meaning of the library document's fields |
 | `alg` in `KdfParams` (`argon2id`) | Every password slot, every one-way secret, passphrase bundles | The KDF and its cost, per record |
-| `the-pit-bundle/1`, `the-pit-snapshot/1`, `the-pit-sealed-file/1`, `the-pit-plain-export/1` | `format` of each exported file | Each export's layout and suite |
+| `the-pit-bundle/1`, `the-pit-channel/1` (deploy and team bundles, ADR-0009/0010), `the-pit-snapshot/1`, `the-pit-sealed-file/1`, `the-pit-plain-export/1` | `format` of each exported file | Each export's layout and suite |
 | A version byte | First byte of `PIT-RQ-…` share requests | The share envelope |
 
 **Algorithm identifiers.** A sealed record (`{"n": …, "c": …}`) carries no identifier of its own:
@@ -82,7 +82,7 @@ attacker could record today and decrypt later:
 
 | Use of X25519 | Risk if recorded | Option |
 | --- | --- | --- |
-| Recipient slots in bundles (`crypto_box` sealed box to an identity) | High: bundles travel over email and chat | A hybrid KEM: X25519 combined with ML-KEM-768 (FIPS 203), the two shared secrets fed through HKDF (the X-Wing construction). A new slot kind in `the-pit-bundle/2`; identities gain an ML-KEM public key, so `PIT-ID-…` codes grow (about 1.2 KB) |
+| Recipient slots in bundles, and the key box in deploy and team channel bundles (`crypto_box` to an identity) | High: bundles travel over email, chat, CI secret stores and shared folders | A hybrid KEM: X25519 combined with ML-KEM-768 (FIPS 203), the two shared secrets fed through HKDF (the X-Wing construction). A new slot kind in `the-pit-bundle/2`; identities gain an ML-KEM public key, so `PIT-ID-…` codes grow (about 1.2 KB) |
 | Shares (`PIT-SH-…`: box to a one-time window key, sealed to the identity) | Medium: short-lived windows, but the envelope is long-lived ciphertext | The same hybrid KEM for both layers, signalled by the request's version byte |
 | GitHub secrets (libsodium sealed box) | Set by GitHub | Follows whatever GitHub adopts |
 
@@ -102,6 +102,7 @@ it is (issue #5). After a deliberate change, run `scripts/crypto-inventory --wri
 - `src/backup.rs`: `crypto_box`, `rand_core`
 - `src/codes.rs`: `sha2`
 - `src/crypto.rs`: `argon2`, `chacha20poly1305`, `getrandom`, `hkdf`, `hmac`, `sha2`, `subtle`
+- `src/deploy.rs`: `crypto_box`, `rand_core`
 - `src/ops.rs`: `crypto_box`, `rand_core`
 - `src/rail/github.rs`: `crypto_box`, `rand_core`
 - `src/s3.rs`: `hmac`, `sha2`
