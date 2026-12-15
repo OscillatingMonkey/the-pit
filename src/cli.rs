@@ -16,6 +16,8 @@ use crate::model::Scope;
 use crate::protocol::{self, Auth};
 use crate::{backup, crypto, paths, presence, service, ui};
 
+mod upkeep;
+
 #[derive(Parser, Debug)]
 #[command(
     name = "pit",
@@ -59,8 +61,10 @@ pub enum Cmd {
     /// Show projects, channels, secrets (names and fingerprints only) and destinations.
     #[command(visible_alias = "list")]
     Ls {
-        /// Only this project or PROJECT/CHANNEL[/CHANNEL…]
+        /// Only this project or PROJECT/CHANNEL[/CHANNEL…] (or global, with NAME)
         target: Option<String>,
+        /// One secret in TARGET: everything about it except its value.
+        name: Option<String>,
     },
     /// Secrets that are declared but still empty.
     Needs {
@@ -107,6 +111,21 @@ pub enum Cmd {
         /// [SCOPE] NAME — scope is global, PROJECT or PROJECT/CHANNEL[/CHANNEL…] (defaults to .pit.toml)
         #[arg(num_args = 1..=2)]
         args: Vec<String>,
+    },
+    /// Secrets and tokens due for rotation, and secrets past or near their expiry.
+    Due {
+        /// How far ahead to look, e.g. 30d (default 14d).
+        #[arg(long, default_value = "14d")]
+        within: String,
+    },
+    /// Replace a secret's value: run its rotate command, or generate a new one.
+    Rotate {
+        /// [SCOPE] NAME — scope is global, PROJECT or PROJECT/CHANNEL[/CHANNEL…] (defaults to .pit.toml)
+        #[arg(num_args = 1..=2)]
+        args: Vec<String>,
+        /// Then push to every destination that receives it, without asking.
+        #[arg(long)]
+        push: bool,
     },
     /// Put a secret's previous value back.
     Rollback {
@@ -530,8 +549,29 @@ pub struct DeclareArgs {
 #[derive(Args, Debug)]
 pub struct EditArgs {
     /// [SCOPE] NAME — scope is global, PROJECT or PROJECT/CHANNEL[/CHANNEL…] (defaults to .pit.toml)
-    #[arg(num_args = 1..=2)]
+    #[arg(num_args = 1..=2, required_unless_present = "connection")]
     args: Vec<String>,
+    /// Edit this connection instead of a secret (takes --rotate-every only).
+    #[arg(long, conflicts_with = "args")]
+    connection: Option<String>,
+    /// How often to replace it, e.g. 90d; `off` to stop reminding.
+    #[arg(long)]
+    rotate_every: Option<String>,
+    /// The program `pit rotate` runs; it prints the new value. Empty to remove (needs approval).
+    #[arg(long)]
+    rotate_command: Option<String>,
+    /// Who to ask about it.
+    #[arg(long)]
+    owner: Option<String>,
+    /// What uses it (comma-separated).
+    #[arg(long, value_delimiter = ',')]
+    used_by: Option<Vec<String>>,
+    /// Where it is issued or managed.
+    #[arg(long)]
+    url: Option<String>,
+    /// When the issuer ends it: YYYY-MM-DD, or a time from today such as 90d; `off` to clear.
+    #[arg(long)]
+    expires: Option<String>,
     /// Its new name.
     #[arg(long)]
     rename: Option<String>,
@@ -621,6 +661,9 @@ pub struct ConnectArgs {
     /// Re-check an existing connection with its service.
     #[arg(long)]
     verify: Option<String>,
+    /// Remind you to replace the token this often, e.g. 90d (kept when you reconnect).
+    #[arg(long)]
+    rotate_every: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -975,7 +1018,7 @@ fn new_password(name: &str) -> Result<Zeroizing<String>> {
     }
 }
 
-fn parse_duration(s: &str) -> Result<u64> {
+pub(crate) fn parse_duration(s: &str) -> Result<u64> {
     let s = s.trim();
     let (n, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()));
     let n: u64 = n
@@ -1172,7 +1215,11 @@ pub fn run(cli: Cli) -> Result<i32> {
             ui::ok(&format!("approved {ticket} — the requester can retry now"));
         }
 
-        Cmd::Ls { target } => ls(target.as_deref())?,
+        Cmd::Ls {
+            target,
+            name: Some(name),
+        } => upkeep::show(target.as_deref().unwrap_or(""), &name)?,
+        Cmd::Ls { target, name: None } => ls(target.as_deref())?,
         Cmd::Needs { project } => {
             let r = call("needs", json!({"project": project}))?;
             let list = r["empty"].as_array().cloned().unwrap_or_default();
@@ -1187,6 +1234,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                     ui::dim(e["description"].as_str().unwrap_or(""))
                 );
             }
+            upkeep::due_summary();
         }
         Cmd::Project(p) => project(p)?,
         Cmd::Channel(c) => channel(c)?,
@@ -1213,8 +1261,31 @@ pub fn run(cli: Cli) -> Result<i32> {
             )?;
             ui::ok(&format!("described {scope}:{name}"));
         }
+        Cmd::Edit(a) if a.connection.is_some() => upkeep::edit_connection(&a)?,
         Cmd::Edit(a) => {
             let (scope, name) = scope_name(&a.args)?;
+            // ADR-0004: the rotate command decides what runs, so it is set on its own, with approval.
+            if let Some(c) = &a.rotate_command {
+                call(
+                    "secret.rotate_command",
+                    json!({"scope": scope, "name": name, "command": c}),
+                )?;
+                ui::ok(&if c.trim().is_empty() {
+                    format!("{scope}:{name} has no rotate command now")
+                } else {
+                    format!("`pit rotate {scope} {name}` will run: {c}")
+                });
+            }
+            let extra = upkeep::edit_args(&a)?;
+            let only_command = a.rotate_command.is_some()
+                && extra.is_empty()
+                && a.rename.is_none()
+                && a.protection.is_none()
+                && a.tags.is_none()
+                && a.description.is_none();
+            if only_command {
+                return Ok(0);
+            }
             let mut args = json!({"scope": scope, "name": name});
             if let Some(r) = a.rename {
                 args["rename"] = json!(r);
@@ -1232,12 +1303,18 @@ pub fn run(cli: Cli) -> Result<i32> {
             if let Some(d) = a.description {
                 args["description"] = json!(d);
             }
+            for (k, v) in &extra {
+                args[k] = v.clone();
+            }
             let r = call("secret.edit", args)?;
+            let now_name = r["name"].as_str().unwrap_or("").to_string();
             ui::ok(&format!(
-                "{scope}:{} updated ({})",
-                r["name"].as_str().unwrap_or(""),
+                "{scope}:{now_name} updated ({})",
                 r["protection"].as_str().unwrap_or("")
             ));
+            if !extra.is_empty() {
+                upkeep::edit_summary(&scope, &now_name)?;
+            }
         }
         Cmd::Rm { args } => {
             let (scope, name) = scope_name(&args)?;
@@ -1271,6 +1348,8 @@ pub fn run(cli: Cli) -> Result<i32> {
                 return Ok(1);
             }
         }
+        Cmd::Due { within } => upkeep::due(&within)?,
+        Cmd::Rotate { args, push } => return upkeep::rotate(&args, push),
         Cmd::Rollback { args } => {
             let (scope, name) = scope_name(&args)?;
             let r = call("secret.rollback", json!({"scope": scope, "name": name}))?;
@@ -1290,12 +1369,13 @@ pub fn run(cli: Cli) -> Result<i32> {
             }
             for c in list {
                 println!(
-                    "  {:<20} {:<8} {:<6} {:<40} verified {}",
+                    "  {:<20} {:<8} {:<6} {:<40} verified {}{}",
                     c["name"].as_str().unwrap_or(""),
                     c["kind"].as_str().unwrap_or(""),
                     c["mode"].as_str().unwrap_or(""),
                     c["account"].as_str().unwrap_or(""),
-                    c["verified"].as_str().unwrap_or("")
+                    c["verified"].as_str().unwrap_or(""),
+                    upkeep::token_age(&c)
                 );
             }
         }
@@ -1683,6 +1763,7 @@ fn status() -> Result<()> {
     if pending > 0 {
         ui::warn(&format!("{pending} request(s) waiting — `pit approvals`"));
     }
+    upkeep::due_line(&r["due"]);
     if let Some((p, l)) = find_link() {
         println!(
             "  this folder → {}/{} ({})",
@@ -2158,6 +2239,7 @@ fn connect(a: ConnectArgs) -> Result<()> {
         .kind
         .ok_or_else(|| Error::Invalid("which service? vercel, github or fly".into()))?;
     let name = a.name.unwrap_or_else(|| kind.clone());
+    let rotate_every = a.rotate_every.as_deref().map(upkeep::period).transpose()?;
     let mut config = BTreeMap::new();
     if let Some(t) = &a.team {
         config.insert("team".to_string(), t.clone());
@@ -2168,7 +2250,7 @@ fn connect(a: ConnectArgs) -> Result<()> {
         ));
         let r = call(
             "conn.add",
-            json!({"name": name, "kind": kind, "mode": "cli", "config": config}),
+            json!({"name": name, "kind": kind, "mode": "cli", "config": config, "rotate_every_secs": rotate_every}),
         )?;
         ui::ok(&format!("{name} → {}", r["account"].as_str().unwrap_or("")));
         return Ok(());
@@ -2196,7 +2278,7 @@ fn connect(a: ConnectArgs) -> Result<()> {
     let token = prompt_hidden("Token: ")?;
     let r = call(
         "conn.add",
-        json!({"name": name, "kind": kind, "mode": "token", "token": token.as_str(), "config": config}),
+        json!({"name": name, "kind": kind, "mode": "token", "token": token.as_str(), "config": config, "rotate_every_secs": rotate_every}),
     )?;
     ui::ok(&format!(
         "{name} → {} (sealed)",
@@ -2287,24 +2369,41 @@ fn diff(target: Option<&str>) -> Result<()> {
     let r = call("remote", json!({"project": p, "channel": c}))?;
     for d in r["destinations"].as_array().cloned().unwrap_or_default() {
         println!(
-            "{} → {}",
+            "{} → {}  {}",
             ui::bold(d["destination"].as_str().unwrap_or("")),
-            d["address"].as_str().unwrap_or("")
+            d["address"].as_str().unwrap_or(""),
+            ui::dim(
+                &d["check"]
+                    .as_str()
+                    .map(|c| format!("({c})"))
+                    .unwrap_or_default()
+            )
         );
         if let Some(e) = d["error"].as_str() {
             ui::warn(e);
             continue;
         }
-        if let Some(n) = d["note"].as_str() {
-            println!("    {}", ui::dim(n));
-            continue;
+        let names = |k: &str| d[k].as_array().cloned().unwrap_or_default();
+        match d["note"].as_str() {
+            Some(n) => println!("    {}", ui::dim(n)),
+            None => println!("    in both: {}", d["in_both"]),
         }
-        println!("    in both: {}", d["in_both"]);
-        for n in d["missing_there"].as_array().cloned().unwrap_or_default() {
+        for n in names("missing_there") {
             println!("    not pushed yet: {}", n.as_str().unwrap_or(""));
         }
-        for n in d["only_there"].as_array().cloned().unwrap_or_default() {
+        for n in names("only_there") {
             println!("    only there:     {}", n.as_str().unwrap_or(""));
+        }
+        // ADR-0006: what changed since the last push, and values that differ at the destination.
+        for n in names("changed_since_push") {
+            println!("    changed since last push: {}", n.as_str().unwrap_or(""));
+        }
+        for n in names("differs_there") {
+            println!("    differs there:  {}", n.as_str().unwrap_or(""));
+        }
+        match d["last_push"].as_str() {
+            Some(t) => println!("    {}", ui::dim(&format!("last push {t}"))),
+            None => println!("    {}", ui::dim("no push recorded yet")),
         }
     }
     Ok(())
@@ -3598,6 +3697,13 @@ fn doctor() -> Result<i32> {
                 "no second factor — `pit mfa totp` or `pit mfa touchid on`",
             );
             check(st["mfa"]["totp"] == json!(true), "authenticator enrolled (works where Touch ID cannot)", "no authenticator — `pit mfa totp` gives a second factor that works without Touch ID");
+            // ADR-0004: overdue rotation or expiry counts as a problem; due soon is a note.
+            let overdue = st["due"]["overdue"].as_u64().unwrap_or(0) > 0;
+            match upkeep::due_text(&st["due"]) {
+                Some(t) if overdue => check(false, "", &t),
+                Some(t) => ui::note(&t),
+                None => check(true, "nothing is overdue for rotation or expiry", ""),
+            }
         }
     }
     let cfg = backup::Config::load().unwrap_or_default();

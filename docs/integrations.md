@@ -13,7 +13,12 @@ address, the connection used, who asked (CLI, console, or an AI client, with the
 and the name and fingerprint of every key sent. `pit log --event push` shows them.
 
 `pit diff myapp/production` compares the names in the channel with the names each destination
-currently holds, without moving any values.
+currently holds, without moving any values. Each push also records the fingerprint of every value
+it sent, so `pit diff` lists the secrets **changed since the last push** to each destination. For
+`dotenv` and `files` destinations it also reads the file and compares fingerprints, so a value
+**edited there by hand** shows up as "differs there". Each destination says which check was made:
+"values compared" (dotenv, files), "names only" (Fly, Vercel, GitHub) or "last push only" (command).
+Values never leave the agent.
 
 `pit dest kinds` prints every kind and its settings.
 

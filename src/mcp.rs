@@ -44,6 +44,8 @@ fn tools() -> Value {
          "inputSchema": {"type": "object", "required": ["project", "channel"], "properties": pc}},
         {"name": "pit_scan", "description": "Look through a project folder for secrets that should live in The Pit (.env files, hard-coded keys, key files). Returns names, file:line places and whether each is committed to git. Never values, and never changes anything; the person imports with `pit scan <folder>`.",
          "inputSchema": {"type": "object", "required": ["folder"], "properties": {"folder": {"type": "string"}, "all": {"type": "boolean", "description": "Include ordinary settings too"}}}},
+        {"name": "pit_due", "description": "Secrets and connection tokens due for rotation, and secrets past or near the expiry their issuer set: overdue first, then upcoming. Names and dates only. Only the person can rotate (`pit rotate` in their terminal).",
+         "inputSchema": {"type": "object", "properties": {"within_days": {"type": "integer", "minimum": 0, "description": "How far ahead to look (default 14)"}}}},
         {"name": "pit_log", "description": "Recent audit log entries: pushes and where they went, reveals, unlocks.",
          "inputSchema": {"type": "object", "properties": {"project": {"type": "string"}, "event": {"type": "string"}, "limit": {"type": "integer"}}}}
     ])
@@ -99,6 +101,11 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
         "pit_diff" => mcp(
             "remote",
             json!({"project": a("project"), "channel": a("channel")}),
+            None,
+        ),
+        "pit_due" => mcp(
+            "due",
+            json!({"within_secs": a("within_days").as_u64().map(|d| d * 86400)}),
             None,
         ),
         "pit_log" => mcp(
