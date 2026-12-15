@@ -231,6 +231,23 @@ pub fn push_dotenv(ctx: &Ctx, items: &[Item]) -> Result<Report> {
     Ok(rep)
 }
 
+/// Write a deploy bundle (ADR-0009) with the same location rules as a .env
+/// file. Returns where it landed.
+pub fn write_bundle(path: &str, data: &[u8]) -> Result<String> {
+    let path = guard_location(&paths::expand_tilde(path))?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| Error::Invalid("path has no folder".into()))?;
+    if !parent.is_dir() {
+        return Err(Error::Invalid(format!(
+            "{} does not exist",
+            parent.display()
+        )));
+    }
+    paths::write_private(&path, data)?;
+    Ok(path.display().to_string())
+}
+
 fn safe_join(dir: &Path, name: &str) -> Result<PathBuf> {
     if !crate::model::safe_relative(name) {
         return Err(Error::Invalid(format!("{} is not a safe file name", name)));

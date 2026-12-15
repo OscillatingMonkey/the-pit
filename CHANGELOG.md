@@ -35,6 +35,17 @@
   `pit disconnect` removes them.
 - `docs/importing.md` pointed to `pit history` for a secret's earlier value; that restores the whole
   library. It now points to `pit versions` and `pit rollback`.
+- Deploy keys: a server or CI job makes its own key with `pit deploy-key new` (no vault there), you
+  add a `deploy` destination with the identity it prints, and `pit push` writes an encrypted bundle of
+  the channel that only that key opens. On the server, `pit run --bundle FILE -- cmd` runs the program
+  with the values, exactly like `pit run`; the key comes from a file or `PIT_DEPLOY_KEY`, which the
+  program never sees. An older bundle is refused once a newer one was used. The first push to a new
+  identity asks you to confirm it. See [docs/integrations.md](docs/integrations.md).
+- Team channels: `pit channel share PROJECT/CHANNEL --to sam` sends a whole channel to teammates'
+  vaults through a shared folder, server or bucket (`pit settings team_target …`), and every push keeps
+  them in step. They bring it in with `pit team pull --accept`; after that, unlocking refreshes it. It
+  arrives read-only, and only newer copies are applied. `pit channel members` and
+  `pit channel unshare` manage who receives it. See [docs/sharing.md](docs/sharing.md).
 - License: AGPL-3.0-only, with a commercial license available for closed-source or hosted use
   ([COMMERCIAL.md](COMMERCIAL.md)). Contributions are accepted under the contributor agreement in
   [CLA.md](CLA.md). Versions up to 0.1.1 stay MIT.

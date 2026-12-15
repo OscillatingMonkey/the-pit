@@ -52,7 +52,7 @@ pub fn select<'a>(
         dest.select.clone()
     };
     // Wildcards only pick up file secrets for destinations that take files.
-    let wants_files = dest.kind == "files";
+    let wants_files = dest.kind == "files" || dest.kind == "deploy";
     let fits = |s: &Secret| wants_files || matches!(s.kind, crate::model::Kind::Text);
 
     for raw in &selectors {
@@ -179,10 +179,26 @@ pub fn pushable(s: &Secret) -> std::result::Result<(), &'static str> {
 /// Every destination that would deliver this secret (or use it as its access
 /// token), as `project/channel → destination (kind)`.
 pub fn receivers(lib: &Library, secret_id: &str) -> Vec<String> {
-    receiving(lib, secret_id)
+    let mut out: Vec<String> = receiving(lib, secret_id)
         .into_iter()
         .map(|(pn, cn, d)| format!("{pn}/{cn} → {} ({})", d.name, d.kind))
-        .collect()
+        .collect();
+    // ADR-0010: members of a team channel receive everything it sees.
+    for (pn, p) in &lib.projects {
+        for (cn, c) in &p.channels {
+            if c.members.is_empty() {
+                continue;
+            }
+            let view = channel_view(lib, pn, cn).unwrap_or_default();
+            if view.values().any(|v| v.secret.id == secret_id) {
+                out.push(format!(
+                    "{pn}/{cn} → its team ({} member(s))",
+                    c.members.len()
+                ));
+            }
+        }
+    }
+    out
 }
 
 /// The destinations that deliver a secret, or take their token from it, as

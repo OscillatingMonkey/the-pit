@@ -72,6 +72,13 @@ pit run -c myapp/development -- ./scripts/dev
 pit needs myapp
 ```
 
+On a server or in CI, where there is no vault, a deploy bundle carries one channel
+(see [deploy](integrations.md#a-server-or-ci-job--deploy)):
+
+```sh
+pit run --bundle myapp.pitbundle -- ./server     # key from PIT_DEPLOY_KEY or ~/.config/pit/deploy.key
+```
+
 A repository can carry a `.pit.toml` (`pit link myapp/development`) so commands inside it need no
 project/channel.
 

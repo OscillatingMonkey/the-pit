@@ -190,6 +190,12 @@ pub enum Cmd {
     },
     /// Run a program with a channel's secrets in its environment (nothing written to disk).
     Run(RunArgs),
+    /// A server or CI job's own key for opening deploy bundles (no vault needed there).
+    #[command(subcommand)]
+    DeployKey(DeployKeyCmd),
+    /// Team channels shared with you: bring them in.
+    #[command(subcommand)]
+    Team(TeamCmd),
     /// Link the current folder to a project/channel (writes .pit.toml, no secrets).
     Link {
         /// PROJECT or PROJECT/CHANNEL[/CHANNEL…] this folder uses
@@ -535,6 +541,62 @@ pub enum ChannelCmd {
         #[arg(long)]
         recursive: bool,
     },
+    /// Share a whole channel with teammates' vaults; every push keeps them in step.
+    Share {
+        /// PROJECT/CHANNEL[/CHANNEL…]
+        target: String,
+        /// A contact's name, their PIT-ID-…, or NAME=PIT-ID-… for someone new (repeatable).
+        #[arg(long, required = true)]
+        to: Vec<String>,
+        /// Add someone who is not a contact yet (compare their `pit identity` first).
+        #[arg(long)]
+        trust: bool,
+    },
+    /// Who a channel is shared with, or whose channel this mirrors.
+    Members {
+        /// PROJECT/CHANNEL[/CHANNEL…]
+        target: String,
+    },
+    /// Stop sending a channel to someone. Rotate what they already have.
+    Unshare {
+        /// PROJECT/CHANNEL[/CHANNEL…]
+        target: String,
+        /// The member to remove (name or PIT-ID-…).
+        #[arg(long)]
+        member: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum DeployKeyCmd {
+    /// Make a key pair here and print its identity (PIT-ID-…) for `pit dest add … --kind deploy`.
+    New {
+        /// Where to write the private key (default ~/.config/pit/deploy.key); - prints it instead, for a CI secret.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Replace an existing key (bundles made for the old one stop opening).
+        #[arg(long)]
+        force: bool,
+    },
+    /// Print the identity of the deploy key in use, to compare with the vault that pushes to it.
+    Show {
+        /// The key file (default: PIT_DEPLOY_KEY, then ~/.config/pit/deploy.key).
+        #[arg(long)]
+        key: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum TeamCmd {
+    /// Bring in team channels shared with you, from the team target (also runs after unlock).
+    Pull {
+        /// Also create mirrors for channels shared with you for the first time.
+        #[arg(long)]
+        accept: bool,
+        /// Accept bundles from this identity, after comparing it with their `pit identity` (repeatable).
+        #[arg(long)]
+        trust: Vec<String>,
+    },
 }
 
 #[derive(Args, Debug)]
@@ -662,7 +724,7 @@ pub struct DestArgs {
     target: String,
     /// The destination's name.
     name: String,
-    /// Where it pushes: fly, vercel, github, dotenv, files or command.
+    /// Where it pushes: fly, vercel, github, dotenv, files, command or deploy.
     #[arg(long, value_parser = dest_kinds())]
     kind: Option<String>,
     /// key=value (repeatable). Values may reference channel secrets as {NAME}.
@@ -719,6 +781,9 @@ pub struct PushArgs {
     /// Push without asking first.
     #[arg(short, long)]
     yes: bool,
+    /// Push to a deploy identity for the first time without asking (compare it first).
+    #[arg(long)]
+    trust: bool,
 }
 
 #[derive(Args, Debug)]
@@ -732,8 +797,17 @@ pub struct RunArgs {
     /// Use a destination's selection.
     #[arg(long)]
     dest: Option<String>,
+    /// Take the values from a deploy bundle instead of the vault (no vault or agent needed).
+    #[arg(long, conflicts_with_all = ["target", "only", "dest"])]
+    bundle: Option<PathBuf>,
+    /// The deploy key for --bundle (default: PIT_DEPLOY_KEY, then ~/.config/pit/deploy.key).
+    #[arg(long, requires = "bundle")]
+    key: Option<PathBuf>,
+    /// With --bundle: list what it holds (names only) and run nothing.
+    #[arg(long, requires = "bundle")]
+    print_names: bool,
     /// The program to run, and its arguments, after --
-    #[arg(trailing_var_arg = true, required = true)]
+    #[arg(trailing_var_arg = true, required_unless_present = "print_names")]
     command: Vec<String>,
 }
 
@@ -1502,6 +1576,8 @@ pub fn run(cli: Cli) -> Result<i32> {
             }
         }
         Cmd::Run(a) => return run_with_env(a),
+        Cmd::DeployKey(d) => deploy_key(d)?,
+        Cmd::Team(TeamCmd::Pull { accept, trust }) => team_pull(accept, &trust)?,
         Cmd::Link { target } => {
             let (p, c) = target_or_link(Some(&target))?;
             let path = std::env::current_dir()?.join(".pit.toml");
@@ -1736,6 +1812,7 @@ pub fn unlock(a: &UnlockArgs) -> Result<()> {
                     "unlocked for {}",
                     ui::dur(r["expires_in"].as_u64().unwrap_or(0))
                 ));
+                after_unlock();
                 return Ok(());
             }
             Err(Error::Refused(m)) => ui::note(&m),
@@ -1770,7 +1847,17 @@ pub fn unlock(a: &UnlockArgs) -> Result<()> {
         "unlocked for {}",
         ui::dur(r["expires_in"].as_u64().unwrap_or(0))
     ));
+    after_unlock();
     Ok(())
+}
+
+/// Refresh team channels already accepted (ADR-0010). Says nothing unless
+/// something changed or needs a decision; a failure is a warning, not an error.
+fn after_unlock() {
+    match protocol::call("cli", "team.pull", json!({"auto": true}), None) {
+        Ok(r) => print_team_pull(&r, true),
+        Err(e) => ui::warn(&format!("team channels were not refreshed: {e}")),
+    }
 }
 
 fn recover() -> Result<()> {
@@ -2117,6 +2204,74 @@ fn channel(c: ChannelCmd) -> Result<()> {
             } else {
                 ui::ok("deleted");
             }
+        }
+        ChannelCmd::Share { target, to, trust } => {
+            let (p, n) = target_or_link(Some(&target))?;
+            let r = call(
+                "channel.share",
+                json!({"project": p, "channel": n, "to": to, "trust": trust}),
+            )?;
+            for m in r["added"].as_array().cloned().unwrap_or_default() {
+                ui::ok(&format!(
+                    "{p}/{n} is shared with {} ({})",
+                    m["name"].as_str().unwrap_or(""),
+                    m["identity"].as_str().unwrap_or("")
+                ));
+            }
+            print_push(&r, false);
+            ui::note("every `pit push` of this channel sends them the current values; they run `pit team pull --accept` once");
+        }
+        ChannelCmd::Members { target } => {
+            let (p, n) = target_or_link(Some(&target))?;
+            let r = call("channel.members", json!({"project": p, "channel": n}))?;
+            if let Some(m) = r["mirror"].as_object() {
+                println!(
+                    "{p}/{n} is a read-only copy of {}'s channel ({})",
+                    m["from_name"].as_str().unwrap_or(""),
+                    m["from"].as_str().unwrap_or("")
+                );
+                println!(
+                    "  {}",
+                    ui::dim(&format!(
+                        "bundle {}, received {}",
+                        m["seq"],
+                        m["received"].as_str().unwrap_or("")
+                    ))
+                );
+            }
+            let list = r["members"].as_array().cloned().unwrap_or_default();
+            if list.is_empty() && r["mirror"].is_null() {
+                ui::note(&format!(
+                    "{p}/{n} is not shared — `pit channel share {p}/{n} --to NAME`"
+                ));
+            }
+            for m in list {
+                println!(
+                    "{}  {}  {}",
+                    ui::bold(m["name"].as_str().unwrap_or("")),
+                    m["identity"].as_str().unwrap_or(""),
+                    ui::dim(&format!("since {}", m["added"].as_str().unwrap_or("")))
+                );
+            }
+        }
+        ChannelCmd::Unshare { target, member } => {
+            let (p, n) = target_or_link(Some(&target))?;
+            let r = call(
+                "channel.unshare",
+                json!({"project": p, "channel": n, "member": member}),
+            )?;
+            ui::ok(&format!(
+                "{p}/{n} is no longer sent to {}",
+                r["removed"].as_str().unwrap_or("")
+            ));
+            if let Some(e) = r["cleanup_error"].as_str() {
+                ui::warn(&format!(
+                    "the last bundle left for them could not be removed: {e}"
+                ));
+            }
+            ui::warn(&format!(
+                "they keep the values they already received — rotate them: `pit rotate {p}/{n} NAME`"
+            ));
         }
     }
     Ok(())
@@ -2470,7 +2625,7 @@ fn connect(a: ConnectArgs) -> Result<()> {
 
 fn push(a: PushArgs) -> Result<i32> {
     let (p, c) = target_or_link(a.target.as_deref())?;
-    let args = json!({"project": p, "channel": c, "destinations": a.destinations, "dry_run": a.dry_run, "force": a.force});
+    let mut args = json!({"project": p, "channel": c, "destinations": a.destinations, "dry_run": a.dry_run, "force": a.force, "trust": a.trust});
     if !a.dry_run && !a.yes && tty() {
         let preview = call(
             "push",
@@ -2480,6 +2635,8 @@ fn push(a: PushArgs) -> Result<i32> {
         if !confirm(&format!("Push {p}/{c}?"))? {
             return Ok(1);
         }
+        // The identities shown above were just confirmed.
+        args["trust"] = json!(true);
     }
     let r = call("push", args)?;
     print_push(&r, a.dry_run);
@@ -2506,6 +2663,12 @@ fn print_push(r: &Value, dry: bool) {
                 ui::note(&head)
             } else {
                 ui::ok(&head)
+            }
+            if v["new_identity"] == json!(true) {
+                ui::warn(&format!(
+                    "first push to deploy identity {} — check it matches what `pit deploy-key show` prints on the server",
+                    v["identity"].as_str().unwrap_or("")
+                ));
             }
             if dry {
                 let names: Vec<&str> = v["sent"]
@@ -2591,13 +2754,21 @@ fn diff(target: Option<&str>) -> Result<()> {
 }
 
 fn run_with_env(a: RunArgs) -> Result<i32> {
+    if let Some(file) = &a.bundle {
+        return run_bundle(file, a.key.as_deref(), a.print_names, &a.command);
+    }
     let (p, c) = target_or_link(a.target.as_deref())?;
     let r = call(
         "run.env",
         json!({"project": p, "channel": c, "select": a.only, "destination": a.dest}),
     )?;
-    let (prog, rest) = a
-        .command
+    exec_with(&r, &p, &c, &a.command)
+}
+
+/// Run `command` with the values in `r` (`env` and `files`, as `run.env`
+/// returns them), and clean up the files after it exits.
+fn exec_with(r: &Value, p: &str, c: &str, command: &[String]) -> Result<i32> {
+    let (prog, rest) = command
         .split_first()
         .ok_or_else(|| Error::Invalid("nothing to run".into()))?;
     let mut cmd = std::process::Command::new(prog);
@@ -2644,7 +2815,9 @@ fn run_with_env(a: RunArgs) -> Result<i32> {
         cmd.env("PIT_FILES_DIR", &dir);
         Some(dir)
     };
-    cmd.env("PIT_PROJECT", &p).env("PIT_CHANNEL", &c);
+    // The deploy key is for `pit` alone (ADR-0009); the program never sees it.
+    cmd.env_remove(crate::deploy::KEY_ENV);
+    cmd.env("PIT_PROJECT", p).env("PIT_CHANNEL", c);
     // Ctrl-C and hang-ups go to the program; `pit` stays alive to clean up after
     // it. A handler (not SIG_IGN) is used so the program still gets the default.
     extern "C" fn wait_for_child(_: libc::c_int) {}
@@ -4200,6 +4373,163 @@ fn receive(a: ReceiveArgs) -> Result<()> {
         r["secret"]["fp"].as_str().unwrap_or("")
     ));
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// deploy keys and team channels (ADR-0009, ADR-0010)
+
+fn deploy_key(d: DeployKeyCmd) -> Result<()> {
+    match d {
+        DeployKeyCmd::New { out, force } => {
+            let (code, id) = crate::deploy::new_key();
+            if out.as_deref() == Some(Path::new("-")) {
+                println!("{}", code.as_str());
+                ui::note(&format!("identity: {id}"));
+                ui::note(&format!(
+                    "store the line above as a CI secret named {} — it is the private key; nothing else needs it",
+                    crate::deploy::KEY_ENV
+                ));
+                return Ok(());
+            }
+            let path = out.unwrap_or_else(crate::deploy::default_key_path);
+            crate::deploy::write_key(&path, &code, force)?;
+            println!("{id}");
+            ui::ok(&format!("private key written to {} (0600)", path.display()));
+            ui::note(&format!(
+                "on your Mac: pit dest add PROJECT/CHANNEL NAME --kind deploy --set id={id} --set path=FILE"
+            ));
+        }
+        DeployKeyCmd::Show { key } => {
+            let (k, from) = crate::deploy::load_key(key.as_deref())?;
+            println!("{}", crate::deploy::public_id(&k)?);
+            ui::note(&format!("from {from}"));
+        }
+    }
+    Ok(())
+}
+
+fn run_bundle(
+    file: &Path,
+    key: Option<&Path>,
+    print_names: bool,
+    command: &[String],
+) -> Result<i32> {
+    let (k, _) = crate::deploy::load_key(key)?;
+    let data = std::fs::read(file)
+        .map_err(|e| Error::Invalid(format!("cannot read {}: {e}", file.display())))?;
+    let got = crate::deploy::open(&k, &data)?;
+    let h = &got.header;
+    if print_names {
+        println!(
+            "{}/{}  {}",
+            h.project,
+            h.channel,
+            ui::dim(&format!(
+                "from {} ({}), bundle {}, made {}",
+                got.from_name,
+                h.from,
+                h.seq,
+                crate::model::fmt_time(h.created)
+            ))
+        );
+        for it in &got.items {
+            match &it.filename {
+                Some(f) => println!("  {}  {}", it.name, ui::dim(&format!("file {f}"))),
+                None => println!("  {}", it.name),
+            }
+        }
+        return Ok(0);
+    }
+    crate::deploy::check_newer(h)?;
+    let mut env = serde_json::Map::new();
+    let mut files = vec![];
+    for it in &got.items {
+        match &it.filename {
+            Some(f) => {
+                files.push(json!({"name": it.name, "filename": f, "b64": crypto::b64e(&it.value)}))
+            }
+            None => {
+                env.insert(
+                    it.name.clone(),
+                    Value::String(String::from_utf8_lossy(&it.value).into_owned()),
+                );
+            }
+        }
+    }
+    let r = json!({"env": env, "files": files});
+    exec_with(&r, &h.project, &h.channel, command)
+}
+
+fn team_pull(accept: bool, trust: &[String]) -> Result<()> {
+    let r = call("team.pull", json!({"accept_new": accept, "trust": trust}))?;
+    print_team_pull(&r, false);
+    Ok(())
+}
+
+fn print_team_pull(r: &Value, quiet: bool) {
+    let list = |k: &str| r[k].as_array().cloned().unwrap_or_default();
+    let line = |e: &Value| {
+        format!(
+            "{} from {} ",
+            e["channel"].as_str().unwrap_or(""),
+            e["from_name"].as_str().unwrap_or("")
+        )
+    };
+    for e in list("added") {
+        ui::ok(&format!("{}(new, read-only)", line(&e)));
+    }
+    for e in list("updated") {
+        ui::ok(&format!("{}updated", line(&e)));
+    }
+    for e in list("new") {
+        ui::note(&format!(
+            "{}is shared with you — `pit team pull --accept` to bring it in",
+            line(&e)
+        ));
+    }
+    for e in list("unconfirmed") {
+        ui::warn(&format!(
+            "{}— {} is not a contact yet. Compare it with what they see in `pit identity`, then `pit team pull --accept --trust {}`",
+            line(&e),
+            e["from"].as_str().unwrap_or(""),
+            e["from"].as_str().unwrap_or("")
+        ));
+    }
+    for e in list("older") {
+        ui::warn(&format!(
+            "{}ignored: bundle {} is older than the one you have",
+            line(&e),
+            e["seq"]
+        ));
+    }
+    for e in list("conflict") {
+        ui::warn(&format!(
+            "{}not applied: you already have a channel there that is not their mirror",
+            line(&e)
+        ));
+    }
+    for e in list("errors") {
+        ui::warn(&format!(
+            "{}{}",
+            e["channel"].as_str().or(e["file"].as_str()).unwrap_or(""),
+            e["error"]
+                .as_str()
+                .map(|m| format!(": {m}"))
+                .unwrap_or_default()
+        ));
+    }
+    let unchanged = list("unchanged").len();
+    let nothing_else = r
+        .as_object()
+        .map(|o| o.keys().all(|k| k == "unchanged"))
+        .unwrap_or(true);
+    if !quiet && nothing_else {
+        if unchanged > 0 {
+            ui::ok(&format!("{unchanged} team channel(s) already up to date"));
+        } else {
+            ui::note("nothing shared with you in the team target");
+        }
+    }
 }
 
 #[cfg(test)]

@@ -287,6 +287,57 @@ pit dest add myapp/production render --kind command --set "run=render-cli env im
 
 The command also receives `PIT_PROJECT`, `PIT_CHANNEL` and `PIT_DESTINATION`.
 
+## A server or CI job — `deploy`
+
+A server (or a CI job) gets its own **deploy key** and an encrypted copy of one channel. It needs
+only the `pit` binary: no vault, no agent, and nothing listens on the network (ADR-0009).
+
+**1. On the server**, make the key:
+
+```sh
+pit deploy-key new             # writes ~/.config/pit/deploy.key (0600), prints PIT-ID-…
+pit deploy-key new --out FILE  # somewhere else ($XDG_CONFIG_HOME/pit/deploy.key by default)
+pit deploy-key new --out -     # for CI: prints the private key; store it as the secret PIT_DEPLOY_KEY
+pit deploy-key show            # the identity of the key in use
+```
+
+**2. On your Mac**, add a `deploy` destination with the identity it printed, and push:
+
+```sh
+pit dest add myapp/production server --kind deploy --set id=PIT-ID-… --set path=/Users/me/deploy/myapp.pitbundle
+pit push myapp/production server
+```
+
+| Setting | |
+| --- | --- |
+| `id` | the deploy key's identity, `PIT-ID-…` |
+| `path` | where to write the bundle on this machine (same location rules as `dotenv`, `0600`) |
+
+The first push to an identity shows it and asks you to confirm it matches what `pit deploy-key show`
+prints on the server (without a terminal: `--trust`), and asks for approval. Copy the file to the
+server however you deploy (scp, rsync, a CI artifact or secret). Wildcards include file secrets;
+one-way secrets are never in a bundle.
+
+**3. On the server**, run the program with the channel's values:
+
+```sh
+pit run --bundle myapp.pitbundle -- ./server               # key from PIT_DEPLOY_KEY or ~/.config/pit/deploy.key
+pit run --bundle myapp.pitbundle --key /etc/myapp/deploy.key -- ./server
+pit run --bundle myapp.pitbundle --print-names             # what it holds: names only
+```
+
+The values reach the program exactly as with `pit run` below. `PIT_DEPLOY_KEY` is read by `pit` and
+removed from the program's environment.
+
+Every bundle has a push number that only grows. The server remembers the newest one it has used for
+each channel, and which vault it came from, in `~/.config/pit/deploy-seen.json` (`PIT_DEPLOY_STATE`
+to put it elsewhere). An older bundle, or one for the same channel from a different vault, is
+refused; running the same bundle again (a restart) is fine. On a CI runner that starts empty, that
+memory lasts one job.
+
+A bundle opens only with the server's key, and is authenticated as coming from your vault. To retire a
+server, remove its destination and rotate the values it had.
+
 ---
 
 ## Running a program with secrets, without writing a file — `pit run`

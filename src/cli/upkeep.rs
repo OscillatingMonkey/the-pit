@@ -370,6 +370,7 @@ pub(super) fn rotate(args: &[String], push_now: bool) -> Result<i32> {
             dry_run: false,
             force: false,
             yes: true,
+            trust: false,
         })?;
         failed |= code != 0;
     }
