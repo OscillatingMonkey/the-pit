@@ -211,7 +211,10 @@ fn recorded_generation(h: &Header) -> Option<u64> {
         .and_then(|b| std::str::from_utf8(&b).ok().and_then(|s| s.parse().ok()))
 }
 
-fn record_generation(h: &Header, generation: u64) {
+/// Record `generation` if it is newer than the one recorded. Also run at every
+/// unlock, so a vault made before this computer had a keyring gets its item
+/// then (ADR-0007).
+pub fn record_generation(h: &Header, generation: u64) {
     if recorded_generation(h)
         .map(|g| generation > g)
         .unwrap_or(true)

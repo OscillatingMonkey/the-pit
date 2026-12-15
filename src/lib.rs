@@ -12,6 +12,7 @@ pub mod complete;
 pub mod console;
 pub mod crypto;
 pub mod error;
+pub mod follow;
 pub mod harden;
 pub mod importer;
 pub mod keychain;

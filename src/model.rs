@@ -76,6 +76,13 @@ pub struct Settings {
     /// from the same terminal go ahead without asking for this long. 0 = ask every time.
     #[serde(default = "approval_window")]
     pub approval_window_secs: u64,
+    /// A machine following this vault (`pit follow`) checks for a newer snapshot this often.
+    #[serde(default = "follow_interval")]
+    pub follow_interval_secs: u64,
+}
+
+fn follow_interval() -> u64 {
+    crate::follow::DEFAULT_INTERVAL_SECS
 }
 
 fn approval_window() -> u64 {
@@ -93,6 +100,7 @@ impl Default for Settings {
             clipboard_secs: 30,
             run_needs_approval: true,
             approval_window_secs: approval_window(),
+            follow_interval_secs: follow_interval(),
         }
     }
 }

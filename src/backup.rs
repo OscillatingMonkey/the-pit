@@ -584,6 +584,13 @@ pub fn restore_snapshot(data: &[u8]) -> Result<Option<PathBuf>> {
         paths::write_private(&p, &bytes)?;
         saved = Some(p);
     }
+    install_snapshot(&snap)?;
+    Ok(saved)
+}
+
+/// Write a checked snapshot's files over the vault and forget the recorded
+/// generation, so the (possibly older) library it holds opens.
+pub fn install_snapshot(snap: &Snapshot) -> Result<()> {
     for (rel, b) in &snap.files {
         let p = paths::home().join(rel);
         if let Some(parent) = p.parent() {
@@ -597,7 +604,7 @@ pub fn restore_snapshot(data: &[u8]) -> Result<Option<PathBuf>> {
             let _ = fs::remove_file(paths::home().join(rel));
         }
     }
-    Ok(saved)
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

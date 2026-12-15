@@ -77,7 +77,9 @@ pit backup target r2 --kind s3 --bucket my-pit-backups --region auto \
 pit backup target aws --kind s3 --bucket my-pit-backups --region us-east-1
 ```
 
-You are asked for an access key; it is kept in the macOS Keychain, not in any file. Give that key
+You are asked for an access key; it is kept in the OS keyring (the macOS Keychain, or the Secret
+Service on Linux: GNOME Keyring, KWallet or KeePassXC), not in any file. A Linux machine without a
+Secret Service (a headless server) cannot use S3 targets; use ssh or rclone there. Give that key
 **write-only** permission on that bucket: a leaked key then cannot read or delete your backups.
 Expire old snapshots with the bucket's lifecycle rules. To restore, add the target again with a
 key that can read.
@@ -150,6 +152,42 @@ factor again if it was Touch ID (`pit mfa touchid on`), and `pit service install
 target first with read keys.
 
 `pit backup inspect FILE` checks a snapshot file is intact without opening it.
+
+## A second machine that follows
+
+A second computer can keep a read-only copy of your vault, updated from the main machine's
+backups. On the second computer, name one of the main machine's targets, written as for `--from`:
+
+```sh
+pit follow "dir:~/Library/Mobile Documents/com~apple~CloudDocs/The Pit backups"
+pit follow ssh:me@home-server:the-pit-backups
+pit unlock                           # the main machine's password
+```
+
+`pit follow` restores the newest backup there, exactly as `pit backup restore latest --from …`
+does, and from then on the agent checks the target every 15 minutes, when it starts and after each
+unlock, and applies a newer backup. The open session moves to it without unlocking again.
+
+```sh
+pit follow                           # what this vault follows, and when it last updated
+pit follow --now                     # check now
+pit status                           # … following ssh:me@home-server:the-pit-backups, updated …
+pit settings follow_interval_secs 5m # on the main machine: how often followers check (60s to 1 day)
+pit follow --off                     # stop following (asks for approval)
+```
+
+**Read-only.** A following vault reveals, runs, pushes, lists, exports and diffs, but refuses
+every change, with: *this vault follows TARGET and is read-only — make the change on the main
+machine, or `pit follow --off` to make this one independent.* After `--off` it keeps what it has and
+takes changes again; give it its own backup target, since both machines then hold the same vault.
+
+**Never backwards.** A backup is applied only if its library generation is newer than the one
+applied last; an older one is refused, whatever its file name says. If the main machine restores an
+older backup, followers stop updating and say so; `pit follow --off` then `pit follow TARGET` starts
+over from it.
+
+A password change on the main machine reaches followers with the next backup: they then unlock with
+the new password.
 
 ## Bundles
 
