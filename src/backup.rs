@@ -923,7 +923,15 @@ fn is_snapshot_name(n: &str) -> bool {
 
 /// Snapshot file names held by a target, oldest first.
 pub fn list(t: &Target) -> Result<Vec<String>> {
-    let mut names: Vec<String> = match t.kind.as_str() {
+    let mut names = names_at(t)?;
+    names.retain(|n| is_snapshot_name(n));
+    names.sort_by_key(|n| parse_name(n).map(|(t, _)| t).unwrap_or(0));
+    Ok(names)
+}
+
+/// Every file name a target holds.
+fn names_at(t: &Target) -> Result<Vec<String>> {
+    Ok(match t.kind.as_str() {
         "dir" => match fs::read_dir(dir_of(t)?) {
             Ok(rd) => rd
                 .flatten()
@@ -960,16 +968,49 @@ pub fn list(t: &Target) -> Result<Vec<String>> {
                 .collect()
         }
         k => return invalid(format!("unknown backup target kind {k}")),
-    };
-    names.retain(|n| is_snapshot_name(n));
-    names.sort_by_key(|n| parse_name(n).map(|(t, _)| t).unwrap_or(0));
-    Ok(names)
+    })
 }
 
 pub fn fetch(t: &Target, name: &str) -> Result<Vec<u8>> {
     if !is_snapshot_name(name) || name.contains('/') {
         return invalid(format!("{name} is not a snapshot name"));
     }
+    fetch_raw(t, name)
+}
+
+/// A file name The Pit writes for other purposes (team channel bundles,
+/// ADR-0010): letters, digits, `-`, `_` and `.`, ending in `suffix`.
+fn is_named(name: &str, suffix: &str) -> bool {
+    name.ends_with(suffix)
+        && !name.starts_with('.')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+}
+
+/// File names ending in `suffix` held by a target.
+pub fn list_named(t: &Target, suffix: &str) -> Result<Vec<String>> {
+    let mut names = names_at(t)?;
+    names.retain(|n| is_named(n, suffix));
+    names.sort();
+    Ok(names)
+}
+
+pub fn fetch_named(t: &Target, name: &str, suffix: &str) -> Result<Vec<u8>> {
+    if !is_named(name, suffix) {
+        return invalid(format!("{name} is not a file The Pit wrote"));
+    }
+    fetch_raw(t, name)
+}
+
+pub fn remove_named(t: &Target, name: &str, suffix: &str) -> Result<()> {
+    if !is_named(name, suffix) {
+        return invalid(format!("{name} is not a file The Pit wrote"));
+    }
+    remove(t, name)
+}
+
+fn fetch_raw(t: &Target, name: &str) -> Result<Vec<u8>> {
     match t.kind.as_str() {
         "dir" => Ok(fs::read(dir_of(t)?.join(name))?),
         "ssh" => {

@@ -34,6 +34,12 @@ pub struct Library {
     /// The newest audit entry when the library was last saved.
     #[serde(default)]
     pub log_seq: u64,
+    /// The number of the last channel bundle sent (ADR-0009). Only grows.
+    #[serde(default)]
+    pub bundle_seq: u64,
+    /// Deploy identities (`PIT-ID-…`) the owner confirmed on a first push, and when.
+    #[serde(default)]
+    pub deploy_ids: BTreeMap<String, i64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -76,6 +82,10 @@ pub struct Settings {
     /// from the same terminal go ahead without asking for this long. 0 = ask every time.
     #[serde(default = "approval_window")]
     pub approval_window_secs: u64,
+    /// Where team channel bundles are dropped and picked up (ADR-0010): a
+    /// backup target's name, or `dir:PATH`, `ssh:USER@HOST:PATH`, `rclone:REMOTE:PATH`.
+    #[serde(default)]
+    pub team_target: String,
 }
 
 fn approval_window() -> u64 {
@@ -93,6 +103,7 @@ impl Default for Settings {
             clipboard_secs: 30,
             run_needs_approval: true,
             approval_window_secs: approval_window(),
+            team_target: String::new(),
         }
     }
 }
@@ -147,6 +158,21 @@ pub struct Channel {
     pub secrets: BTreeMap<String, Secret>,
     #[serde(default)]
     pub destinations: BTreeMap<String, Destination>,
+    /// People whose vaults receive this channel on every push, by identity (ADR-0010).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub members: BTreeMap<String, Contact>,
+    /// Set when this channel is a read-only copy of someone else's team channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror: Option<Mirror>,
+}
+
+/// Where a mirrored team channel comes from, and the newest bundle applied.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Mirror {
+    pub from: String,
+    pub from_name: String,
+    pub seq: u64,
+    pub received: i64,
 }
 
 fn yes() -> bool {
@@ -256,7 +282,7 @@ pub enum StoredData {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Destination {
     pub name: String,
-    /// fly | vercel | github | dotenv | files | command
+    /// fly | vercel | github | dotenv | files | command | deploy
     pub kind: String,
     #[serde(default)]
     pub description: String,
@@ -456,6 +482,14 @@ impl Library {
     }
 
     pub fn secrets_mut(&mut self, scope: &Scope) -> Result<&mut BTreeMap<String, Secret>> {
+        if let Scope::Channel(p, c) = scope {
+            if let Some(m) = &self.channel(p, c)?.mirror {
+                return Err(crate::error::Error::Refused(format!(
+                    "{p}/{c} is a team channel owned by {} ({}); it is read-only here — ask them to change it",
+                    m.from_name, m.from
+                )));
+            }
+        }
         Ok(match scope {
             Scope::Global => &mut self.globals,
             Scope::Project(p) => &mut self.project_mut(p)?.secrets,

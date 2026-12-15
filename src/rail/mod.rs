@@ -150,12 +150,21 @@ pub const KINDS: &[KindInfo] = &[
         ],
         needs_connection: false,
     },
+    KindInfo {
+        kind: "deploy",
+        summary: "an encrypted bundle for one server or CI job's deploy key (`pit run --bundle` opens it there)",
+        config: &[
+            ("id", "the deploy key's identity, PIT-ID-… (from `pit deploy-key new` on the server)"),
+            ("path", "where to write the bundle on this machine, for you to copy or sync to the server"),
+        ],
+        needs_connection: false,
+    },
 ];
 
 pub fn kind_info(kind: &str) -> Result<&'static KindInfo> {
     KINDS.iter().find(|k| k.kind == kind).ok_or_else(|| {
         Error::Invalid(format!(
-            "unknown destination kind {kind} (fly, vercel, github, dotenv, files, command)"
+            "unknown destination kind {kind} (fly, vercel, github, dotenv, files, command, deploy)"
         ))
     })
 }
@@ -176,6 +185,7 @@ pub fn address(kind: &str, cfg: &BTreeMap<String, String>) -> String {
             "command:{}",
             g("run").split_whitespace().next().unwrap_or("")
         ),
+        "deploy" => format!("deploy:{}", g("path")),
         _ => kind.to_string(),
     }
 }
@@ -188,6 +198,10 @@ pub fn push(kind: &str, ctx: &Ctx, items: &[Item]) -> Result<Report> {
         "dotenv" => local::push_dotenv(ctx, items),
         "files" => local::push_files(ctx, items),
         "command" => command::push(ctx, items),
+        // Sealed to the destination's identity by the agent (`team::push_deploy`).
+        "deploy" => Err(Error::Invalid(
+            "deploy bundles are written by `pit push`".into(),
+        )),
         _ => Err(Error::Invalid(format!("unknown destination kind {kind}"))),
     }
 }

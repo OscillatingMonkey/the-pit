@@ -73,3 +73,58 @@ If a window closes first, open a new one and ask for a new share; an old share c
 Opening needs both the recipient's identity key and the window key. The identity layer means only the
 confirmed person's vault can open a share; the window layer means even they cannot once the window has
 closed. AI clients (MCP) cannot share, open windows or save shares.
+
+## Sharing a whole channel with a team
+
+`pit share` hands over one secret, once. A **team channel** sends a whole channel to several people's
+vaults, and every push keeps their copies in step (ADR-0010).
+
+**1. Everyone picks the same drop place** — a folder they all sync, an ssh host, an rclone remote or an
+S3 bucket. Bundles there are encrypted to each person; the place only carries files.
+
+```sh
+pit settings team_target dir:/Users/me/Dropbox/team-pit     # or ssh:me@host:pit-team, rclone:drive:pit-team
+pit settings team_target NAME                               # or a backup target by name (S3 needs one)
+```
+
+Use a folder of its own: a backup target you also back up to would get your vault snapshots too.
+
+**2. The owner shares the channel:**
+
+```sh
+pit channel share myapp/development --to sam                  # a contact, by name
+pit channel share myapp/development --to sam=PIT-ID-… --trust # someone new, after comparing `pit identity`
+pit channel members myapp/development                         # who receives it
+```
+
+Sharing asks for approval and sends the channel to the new members at once. From then on, every
+`pit push myapp/development` (without naming destinations) sends each member the current values —
+the channel's own and what it inherits, as `pit run` would see them. The channel does not need any
+destination for that. A change you set but do not push stays with you.
+
+**3. Each member brings it in:**
+
+```sh
+pit team pull --accept                 # the first time: asks for approval
+pit team pull --accept --trust PIT-ID-…   # if the owner is not a contact yet (compare identities first)
+```
+
+After that, unlocking the pit refreshes it (or run `pit team pull`). The channel arrives as a
+**read-only mirror**: you can reveal its values, `pit run` with it and push it to your own
+destinations, but setting, editing or removing its secrets is refused, naming the owner. A mirror
+keeps the owner's protection and does not inherit from your project.
+
+Only a newer bundle is ever applied; an older copy put back in the drop place is reported and
+ignored. A bundle from someone who is not a contact is held back until you `--trust` them.
+
+**Removing someone:**
+
+```sh
+pit channel unshare myapp/development --member sam
+```
+
+Nothing more is sent to them, and the last bundle left for them is deleted. They keep the values they
+already received: rotate them (`pit rotate myapp/development NAME`) and push.
+
+Sharing, unsharing and accepting a new team channel always ask for approval; refreshing mirrors you
+already accepted does not. AI clients (MCP) can do none of them.

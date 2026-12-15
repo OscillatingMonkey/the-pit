@@ -111,7 +111,7 @@ A `hashed` secret has nothing left to decrypt, so it can never be pushed. The Pi
 
 A destination is a place one channel's secrets go. It has:
 
-- a **kind** — `fly`, `vercel`, `github`, `dotenv`, `files` or `command` (see [integrations](integrations.md));
+- a **kind** — `fly`, `vercel`, `github`, `dotenv`, `files`, `command` or `deploy` (see [integrations](integrations.md));
 - **settings** — `--set app=myapp-api`. A setting can refer to a **plain** secret in the channel as
   `{NAME}`, so an app name can live in the pit too: `--set app={FLY_APP}`. Settings are addresses —
   they appear in logs — so sealed secrets cannot be used there; credentials go through a connection

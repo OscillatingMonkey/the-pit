@@ -47,6 +47,9 @@ const EVENTS: &[(&str, &str)] = &[
     ("share.send", "a secret shared with someone"),
     ("share.accept", "a shared secret saved"),
     ("share.request", "a receive window opened"),
+    ("channel.share", "a channel shared with teammates"),
+    ("channel.unshare", "a teammate removed from a channel"),
+    ("team.pull", "a team channel brought in"),
     ("channel.add", "a channel added"),
     ("channel.rm", "a channel deleted"),
     ("project.add", "a project added"),
@@ -424,6 +427,9 @@ impl Engine {
                 2 if top == "mv" => self.scopes(),
                 _ => vec![],
             },
+            "to" | "member" if top == "channel" => {
+                self.listing("contact.list", "contacts", "name", "identity")
+            }
             "into" | "to" if top != "share" && top != "backup" => self.scopes(),
             "to" if top == "share" => vec![cand(FILES, "")],
             "to" | "from" if top == "backup" => self.backup_targets(),

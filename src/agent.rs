@@ -580,6 +580,8 @@ fn init(state: &Shared, caller: &Caller, req: &Request) -> Result<Value> {
         },
         last_password_unlock: now(),
         log_seq: 0,
+        bundle_seq: 0,
+        deploy_ids: Default::default(),
     };
     let (mut header, keys, rk, generation) = vault::create(password.as_bytes(), &lib)?;
     if quick {

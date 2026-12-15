@@ -52,7 +52,7 @@ pub fn select<'a>(
         dest.select.clone()
     };
     // Wildcards only pick up file secrets for destinations that take files.
-    let wants_files = dest.kind == "files";
+    let wants_files = dest.kind == "files" || dest.kind == "deploy";
     let fits = |s: &Secret| wants_files || matches!(s.kind, crate::model::Kind::Text);
 
     for raw in &selectors {
@@ -196,6 +196,13 @@ pub fn receivers(lib: &Library, secret_id: &str) -> Vec<String> {
                 if delivered || token {
                     out.push(format!("{pn}/{cn} → {} ({})", d.name, d.kind));
                 }
+            }
+            // ADR-0010: members of a team channel receive everything it sees.
+            if !c.members.is_empty() && view.values().any(|v| v.secret.id == secret_id) {
+                out.push(format!(
+                    "{pn}/{cn} → its team ({} member(s))",
+                    c.members.len()
+                ));
             }
         }
     }

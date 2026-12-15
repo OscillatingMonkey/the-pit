@@ -104,6 +104,9 @@ const AI_REFUSED: &[&str] = &[
     "share.accept",
     "share.cancel",
     "contact.rm",
+    "channel.share",
+    "channel.unshare",
+    "team.pull",
 ];
 
 const ALWAYS_APPROVE: &[&str] = &[
@@ -127,6 +130,8 @@ const ALWAYS_APPROVE: &[&str] = &[
     "secret.rm",
     "secret.rollback",
     "share.send",
+    "channel.share",
+    "channel.unshare",
 ];
 
 /// A scope is protected if a protected channel can see what is in it: the
@@ -229,6 +234,21 @@ fn describe(req: &Request) -> String {
             }
         ),
         "run.env" => format!("load {pc} into a program's environment"),
+        "channel.share" => format!(
+            "send {pc} to {} on every push (team channel)",
+            strings(req, "to").join(", ")
+        ),
+        "channel.unshare" => format!("stop sending {pc} to {}", o(req, "member").unwrap_or("")),
+        "team.pull" => "bring in team channels shared with you".into(),
+        "dest.add" | "dest.edit" if o(req, "kind") == Some("deploy") => format!(
+            "{} destination {name} in {pc}: deploy bundles for {}",
+            if req.op == "dest.add" {
+                "add"
+            } else {
+                "change"
+            },
+            map(req, "config").get("id").cloned().unwrap_or_default()
+        ),
         "absorb" => format!(
             "absorb values from {pc} {}",
             o(req, "destination").unwrap_or("")
@@ -285,7 +305,9 @@ pub fn needs_approval(state: &Shared, caller: &Caller, req: &Request) -> Result<
         // A dry run sends nothing and shows only names, so it never asks.
         "push" => {
             !b(req, "dry_run").unwrap_or(false)
-                && (protected || (ai && lib.settings.ai_push_needs_approval))
+                && (protected
+                    || (ai && lib.settings.ai_push_needs_approval)
+                    || first_deploy(lib, req))
         }
         "absorb" => (protected || ai) && !b(req, "dry_run").unwrap_or(false),
         "run.env" => protected || lib.settings.run_needs_approval,
@@ -304,11 +326,19 @@ pub fn needs_approval(state: &Shared, caller: &Caller, req: &Request) -> Result<
         // Receiving is like `pit set`: a new value asks on protected scopes,
         // replacing an existing one always asks.
         "share.accept" => protected || b(req, "overwrite").unwrap_or(false),
+        // Refreshing mirrors already accepted asks nothing (ADR-0010); a new
+        // mirror or a newly trusted sender does.
+        "team.pull" => b(req, "accept_new").unwrap_or(false) || !strings(req, "trust").is_empty(),
         // Opening a receive window, reading who a share is from, listing and
         // closing windows, and listing contacts hand out no value.
         "share.request" | "share.open" | "share.pending" | "share.cancel" | "contact.list"
         | "contact.rm" => false,
         _ => false,
+    };
+    let reason = if op == "push" && first_deploy(lib, req) {
+        format!("{reason} — including a deploy identity never pushed to before")
+    } else {
+        reason
     };
     Ok(if need { Some(reason) } else { None })
 }
@@ -814,6 +844,14 @@ pub fn dispatch(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value
                 "ai_push_needs_approval" => st.ai_push_needs_approval = val == "true",
                 "run_needs_approval" => st.run_needs_approval = val == "true",
                 "approval_window_secs" => st.approval_window_secs = num()?.min(30 * 60),
+                "team_target" if val == "none" => st.team_target.clear(),
+                "team_target" => {
+                    let old = std::mem::replace(&mut st.team_target, val.trim().to_string());
+                    if let Err(e) = crate::team::target(&s.lib) {
+                        s.lib.settings.team_target = old;
+                        return Err(e);
+                    }
+                }
                 _ => return invalid(format!("unknown setting {key}")),
             }
             s.save()?;
@@ -873,6 +911,33 @@ pub fn dispatch(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value
         "share.send" => share_send(s, caller, req),
         "share.open" => share_open(s, req),
         "share.accept" => share_accept(s, caller, req),
+        "channel.share" => crate::team::share(
+            s,
+            &caller.actor,
+            arg(req, "project")?,
+            arg(req, "channel")?,
+            &strings(req, "to"),
+            b(req, "trust").unwrap_or(false),
+        ),
+        "channel.members" => crate::team::members(s, arg(req, "project")?, arg(req, "channel")?),
+        "channel.unshare" => crate::team::unshare(
+            s,
+            &caller.actor,
+            arg(req, "project")?,
+            arg(req, "channel")?,
+            arg(req, "member")?,
+        ),
+        "team.pull" => {
+            if b(req, "auto").unwrap_or(false) && s.lib.settings.team_target.is_empty() {
+                return Ok(json!({}));
+            }
+            crate::team::pull(
+                s,
+                &caller.actor,
+                b(req, "accept_new").unwrap_or(false),
+                &strings(req, "trust"),
+            )
+        }
         "contact.list" => Ok(
             json!({"contacts": s.lib.contacts.iter().map(|(id, c)| json!({"identity": id, "name": c.name, "added": fmt_time(c.added)})).collect::<Vec<_>>()}),
         ),
@@ -914,7 +979,7 @@ fn s_(req: &Request, k: &str) -> Result<String> {
 /// Add a channel, and any channels above it that do not exist yet. A new
 /// channel named `production` is protected unless `protected` says otherwise.
 /// Returns the paths created, outermost first.
-fn add_channel_path(
+pub(crate) fn add_channel_path(
     project: &mut Project,
     path: &str,
     description: &str,
@@ -947,6 +1012,8 @@ pub fn new_channel(name: &str, description: &str, protected: bool) -> Channel {
         protected,
         secrets: BTreeMap::new(),
         destinations: BTreeMap::new(),
+        members: BTreeMap::new(),
+        mirror: None,
     }
 }
 
@@ -1402,6 +1469,10 @@ fn dest_upsert(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value>
     if let Some(cn) = o(req, "connection") {
         d.connection = if cn.is_empty() { None } else { Some(cn.into()) };
     }
+    if let Some(id) = d.config.get("id").filter(|_| d.kind == "deploy") {
+        let id = crate::deploy::canonical_id(id)?;
+        d.config.insert("id".into(), id);
+    }
     let one_way = resolve::one_way_selected(&s.lib, &p, &c, &d);
     let out = json!({"name": d.name, "kind": d.kind, "address": rail::address(&d.kind, &d.config), "one_way": one_way});
     s.lib
@@ -1625,6 +1696,8 @@ fn push(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value> {
     let ch = s.lib.channel(&project, &channel)?;
     let protected = s.lib.channel_protected(&project, &channel);
     let wanted = strings(req, "destinations");
+    // ADR-0010: a push without named destinations also goes to the channel's members.
+    let to_members = wanted.is_empty() && !ch.members.is_empty();
     let dests: Vec<Destination> = if wanted.is_empty() {
         ch.destinations.values().cloned().collect()
     } else {
@@ -1637,11 +1710,14 @@ fn push(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value> {
             })
             .collect::<Result<_>>()?
     };
-    if dests.is_empty() {
+    if dests.is_empty() && !to_members {
         return invalid(format!(
             "{project}/{channel} has no destinations — add one with `pit dest add`"
         ));
     }
+    let seq = crate::team::next_seq(&s.lib);
+    let trust = b(req, "trust").unwrap_or(false);
+    let mut bundled = false;
     let mut results = vec![];
     for d in dests {
         // Logged before anything is sent: if the log cannot be written, nothing goes out.
@@ -1653,9 +1729,19 @@ fn push(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value> {
                        "address": rail::address(&d.kind, &d.config)}),
             )?;
         }
-        let r = push_one(s, &project, &channel, protected, &d, dry, force);
+        let r = if d.kind == "deploy" {
+            crate::team::push_deploy(s, &project, &channel, &d, dry, trust, seq)
+        } else {
+            push_one(s, &project, &channel, protected, &d, dry, force)
+        };
         let (ok, value) = match r {
             Ok((v, keys, skipped, address, via)) => {
+                if d.kind == "deploy" && !dry {
+                    bundled = true;
+                    if let Some(id) = v["identity"].as_str() {
+                        s.lib.deploy_ids.entry(id.to_string()).or_insert(now());
+                    }
+                }
                 s.audit(
                     "push",
                     &caller.actor,
@@ -1679,10 +1765,43 @@ fn push(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value> {
         };
         results.push(json!({"ok": ok, "result": value}));
     }
+    if to_members {
+        for (ok, value) in
+            crate::team::deliver(s, &caller.actor, &project, &channel, seq, dry, None)?
+        {
+            bundled |= ok && !dry;
+            results.push(json!({"ok": ok, "result": value}));
+        }
+    }
+    if bundled {
+        s.lib.bundle_seq = seq;
+        s.save()?;
+    }
     Ok(json!({"project": project, "channel": channel, "dry_run": dry, "results": results}))
 }
 
-type PushOut = (Value, Vec<Value>, Vec<Value>, String, String);
+use crate::team::PushOut;
+
+/// Whether a push would reach a deploy identity for the first time (ADR-0009).
+fn first_deploy(lib: &Library, req: &Request) -> bool {
+    let (Some(p), Some(c)) = (o(req, "project"), o(req, "channel")) else {
+        return false;
+    };
+    let wanted = strings(req, "destinations");
+    lib.channel(p, c)
+        .map(|ch| {
+            ch.destinations.values().any(|d| {
+                d.kind == "deploy"
+                    && (wanted.is_empty() || wanted.contains(&d.name))
+                    && d.config
+                        .get("id")
+                        .and_then(|i| crate::deploy::canonical_id(i).ok())
+                        .map(|i| !lib.deploy_ids.contains_key(&i))
+                        .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false)
+}
 
 fn push_one(
     s: &Session,
