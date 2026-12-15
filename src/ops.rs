@@ -897,7 +897,11 @@ pub fn dispatch(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value
         "mfa.touchid" => {
             let on = b(req, "enable").unwrap_or(true);
             if on && !crate::presence::available() {
-                return invalid("Touch ID is not available on this Mac");
+                return invalid(if cfg!(target_os = "macos") {
+                    "Touch ID is not available on this Mac"
+                } else {
+                    "Touch ID is not available on this platform"
+                });
             }
             s.lib.mfa.touch_id = on;
             s.save()?;
@@ -930,6 +934,13 @@ pub fn dispatch(s: &mut Session, caller: &Caller, req: &Request) -> Result<Value
         }
         "device.set" => {
             let on = b(req, "enable").unwrap_or(true);
+            // ADR-0014: quick unlock is opened by Touch ID; Windows Hello is not supported.
+            #[cfg(windows)]
+            if on {
+                return invalid(
+                    "quick unlock is not available on this platform (it needs Touch ID)",
+                );
+            }
             if on {
                 s.header.enable_device(&s.keys.vmk)?;
             } else {

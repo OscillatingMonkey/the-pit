@@ -1521,6 +1521,7 @@ dependencies = [
  "time",
  "toml",
  "ureq",
+ "windows-sys 0.61.2",
  "zbus",
  "zeroize",
  "zxcvbn",

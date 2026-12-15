@@ -2430,6 +2430,11 @@ fn reveal(a: RevealArgs) -> Result<()> {
         ui::ok(&format!("written to {} (0600)", out.display()));
         return Ok(());
     }
+    // ADR-0014: the clipboard helper is not ported to Windows.
+    #[cfg(windows)]
+    if a.copy {
+        return invalid("--copy is not available on Windows yet; use --out PATH");
+    }
     if a.copy {
         let mut child = std::process::Command::new("pbcopy")
             .stdin(std::process::Stdio::piped())
@@ -2844,10 +2849,25 @@ fn exec_with(r: &Value, p: &str, c: &str, command: &[String]) -> Result<i32> {
     cmd.env("PIT_PROJECT", p).env("PIT_CHANNEL", c);
     // Ctrl-C and hang-ups go to the program; `pit` stays alive to clean up after
     // it. A handler (not SIG_IGN) is used so the program still gets the default.
-    extern "C" fn wait_for_child(_: libc::c_int) {}
-    for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
+    #[cfg(unix)]
+    {
+        extern "C" fn wait_for_child(_: libc::c_int) {}
+        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
+            unsafe {
+                libc::signal(sig, wait_for_child as *const () as libc::sighandler_t);
+            }
+        }
+    }
+    // ADR-0014: Windows sends Ctrl-C and Ctrl-Break to every process on the console. `pit`
+    // answers them itself (handlers are not inherited, so the program keeps the default).
+    #[cfg(windows)]
+    {
+        unsafe extern "system" fn wait_for_child(event: u32) -> windows_sys::core::BOOL {
+            use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT};
+            (event == CTRL_C_EVENT || event == CTRL_BREAK_EVENT) as windows_sys::core::BOOL
+        }
         unsafe {
-            libc::signal(sig, wait_for_child as *const () as libc::sighandler_t);
+            windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(wait_for_child), 1);
         }
     }
     let status = cmd
@@ -4243,11 +4263,17 @@ fn doctor() -> Result<i32> {
         }
     };
     let home = paths::home();
-    use std::os::unix::fs::MetadataExt;
-    let md = std::fs::metadata(&home).ok();
     check(
-        md.as_ref().map(|m| m.mode() & 0o077 == 0).unwrap_or(false),
-        &format!("{} is private (0700)", home.display()),
+        paths::home_is_private(),
+        &format!(
+            "{} is private ({})",
+            home.display(),
+            if cfg!(windows) {
+                "owner-only access"
+            } else {
+                "0700"
+            }
+        ),
         &format!("{} is missing or readable by others", home.display()),
     );
     check(

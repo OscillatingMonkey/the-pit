@@ -1,22 +1,29 @@
 //! Running the agent (and scheduled backups) as login services.
 //! macOS: launchd user agents in the GUI session, so Touch ID can prompt.
 //! Linux: systemd user units.
+//! Windows: per-user Task Scheduler tasks (ADR-0014).
 
+#[cfg(unix)]
 use std::path::PathBuf;
 use std::process::Command;
 
 use crate::error::{invalid, Error, Result};
 use crate::{paths, ui};
 
+#[cfg(windows)]
+pub use task::{backup_catchup, catchup_installed, cmd, installed};
+
 const AGENT: &str = "dev.thepit.agent";
 const BACKUP: &str = "dev.thepit.backup";
 
+#[cfg(unix)]
 fn launch_agents() -> PathBuf {
     dirs::home_dir()
         .unwrap_or_default()
         .join("Library/LaunchAgents")
 }
 
+#[cfg(unix)]
 fn uid() -> u32 {
     unsafe { libc::getuid() }
 }
@@ -27,6 +34,7 @@ fn xml_escape(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
+#[cfg(unix)]
 fn plist(label: &str, args: &[String], keep_alive: bool, interval: Option<u64>) -> String {
     let args_xml: String = args
         .iter()
@@ -77,6 +85,7 @@ fn plist(label: &str, args: &[String], keep_alive: bool, interval: Option<u64>) 
     )
 }
 
+#[cfg(unix)]
 fn load(label: &str, path: &PathBuf) -> Result<()> {
     let _ = Command::new("launchctl")
         .args(["bootout", &format!("gui/{}/{label}", uid())])
@@ -94,12 +103,14 @@ fn load(label: &str, path: &PathBuf) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn unload(label: &str) {
     let _ = Command::new("launchctl")
         .args(["bootout", &format!("gui/{}/{label}", uid())])
         .output();
 }
 
+#[cfg(unix)]
 pub fn installed() -> bool {
     if cfg!(target_os = "macos") {
         launch_agents().join(format!("{AGENT}.plist")).exists()
@@ -108,10 +119,12 @@ pub fn installed() -> bool {
     }
 }
 
+#[cfg(unix)]
 fn systemd_dir() -> PathBuf {
     dirs::config_dir().unwrap_or_default().join("systemd/user")
 }
 
+#[cfg(unix)]
 pub fn cmd(action: &str) -> Result<()> {
     let exe = paths::self_exe().display().to_string();
     match action {
@@ -206,6 +219,7 @@ pub fn cmd(action: &str) -> Result<()> {
     }
 }
 
+#[cfg(unix)]
 pub fn catchup_installed() -> bool {
     if cfg!(target_os = "macos") {
         launch_agents().join(format!("{BACKUP}.plist")).exists()
@@ -217,6 +231,7 @@ pub fn catchup_installed() -> bool {
 /// A light check every 15 minutes (and on wake) that sends any backup still
 /// owed — for when the agent is not running. It does nothing when every target
 /// is up to date.
+#[cfg(unix)]
 pub fn backup_catchup(on: bool) -> Result<()> {
     let exe = paths::self_exe().display().to_string();
     if cfg!(target_os = "macos") {
@@ -257,5 +272,190 @@ pub fn backup_catchup(on: bool) -> Result<()> {
             .args(["--user", "enable", "--now", "the-pit-backup.timer"])
             .status()?;
         Ok(())
+    }
+}
+
+// ADR-0014: on Windows the agent and the backup catch-up are per-user scheduled tasks, run
+// as this user in their logon session (so Credential Manager is open to them), registered
+// with `schtasks /Create /XML` from a file in the private state folder.
+#[cfg(windows)]
+mod task {
+    use super::*;
+
+    fn schtasks(args: &[&str]) -> std::io::Result<std::process::Output> {
+        Command::new("schtasks").args(args).output()
+    }
+
+    fn exists(name: &str) -> bool {
+        schtasks(&["/Query", "/TN", name])
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    fn task_xml(description: &str, triggers: &str, settings: &str, args: &str) -> Result<String> {
+        let sid = crate::win::my_sid()?;
+        Ok(format!(
+            r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>{}</Description></RegistrationInfo>
+  <Triggers>
+{triggers}  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>{sid}</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+{settings}  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{}</Command>
+      <Arguments>{args}</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+"#,
+            xml_escape(description),
+            xml_escape(&paths::self_exe().display().to_string()),
+        ))
+    }
+
+    /// Register (or replace) task `name`. schtasks reads the XML as UTF-16 with a byte-order mark.
+    fn register(name: &str, xml: &str) -> Result<()> {
+        paths::private_dir(&paths::state_dir())?;
+        let file = paths::state_dir().join(format!("{name}.xml"));
+        let mut bytes = vec![0xFF, 0xFE];
+        bytes.extend(xml.encode_utf16().flat_map(|u| u.to_le_bytes()));
+        paths::write_private(&file, &bytes)?;
+        let path = file.display().to_string();
+        let out = schtasks(&["/Create", "/TN", name, "/XML", &path, "/F"]);
+        let _ = std::fs::remove_file(&file);
+        let out = out?;
+        if !out.status.success() {
+            return Err(Error::Invalid(format!(
+                "Task Scheduler could not register {name}: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        Ok(())
+    }
+
+    fn unregister(name: &str) {
+        let _ = schtasks(&["/End", "/TN", name]);
+        let _ = schtasks(&["/Delete", "/TN", name, "/F"]);
+    }
+
+    fn user_trigger(delay: &str) -> Result<String> {
+        Ok(format!(
+            "    <LogonTrigger><Enabled>true</Enabled><UserId>{}</UserId>{delay}</LogonTrigger>\n",
+            crate::win::my_sid()?
+        ))
+    }
+
+    pub fn installed() -> bool {
+        exists(AGENT)
+    }
+
+    pub fn catchup_installed() -> bool {
+        exists(BACKUP)
+    }
+
+    fn note_pit_home() {
+        if std::env::var_os("PIT_HOME").is_some() {
+            ui::note("the task starts with your user environment: set PIT_HOME there too (setx PIT_HOME …)");
+        }
+    }
+
+    pub fn cmd(action: &str) -> Result<()> {
+        match action {
+            "install" => {
+                paths::ensure_layout()?;
+                if crate::protocol::agent_running() {
+                    let _ = crate::protocol::call("cli", "shutdown", serde_json::json!({}), None);
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                }
+                let xml = task_xml(
+                    "The Pit agent",
+                    &user_trigger("")?,
+                    "    <RestartOnFailure><Interval>PT1M</Interval><Count>3</Count></RestartOnFailure>\n",
+                    "agent",
+                )?;
+                register(AGENT, &xml)?;
+                let _ = schtasks(&["/Run", "/TN", AGENT]);
+                ui::ok(&format!(
+                    "the agent starts at login (Task Scheduler: {AGENT})"
+                ));
+                note_pit_home();
+                if crate::backup::Config::load()
+                    .map(|c| c.auto)
+                    .unwrap_or(true)
+                {
+                    backup_catchup(true)?;
+                    ui::ok("backups follow every change, with a catch-up check every 15 min");
+                }
+                Ok(())
+            }
+            "uninstall" => {
+                unregister(AGENT);
+                let _ = backup_catchup(false);
+                ui::ok("the agent no longer starts at login");
+                Ok(())
+            }
+            "status" => {
+                println!(
+                    "login service: {}",
+                    if installed() {
+                        "installed"
+                    } else {
+                        "not installed"
+                    }
+                );
+                println!(
+                    "agent: {}",
+                    if crate::protocol::agent_running() {
+                        "running"
+                    } else {
+                        "not running"
+                    }
+                );
+                Ok(())
+            }
+            "restart" => {
+                if crate::protocol::agent_running() {
+                    let _ = crate::protocol::call("cli", "shutdown", serde_json::json!({}), None);
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                }
+                if installed() {
+                    let _ = schtasks(&["/Run", "/TN", AGENT]);
+                } else {
+                    crate::protocol::ensure_agent()?;
+                }
+                ui::ok("agent restarted (locked)");
+                Ok(())
+            }
+            _ => invalid("use: pit service install | uninstall | status | restart"),
+        }
+    }
+
+    pub fn backup_catchup(on: bool) -> Result<()> {
+        if !on {
+            unregister(BACKUP);
+            return Ok(());
+        }
+        let every_15_min = "    <TimeTrigger><StartBoundary>2026-01-01T00:00:00</StartBoundary><Enabled>true</Enabled><Repetition><Interval>PT15M</Interval></Repetition></TimeTrigger>\n";
+        let triggers = format!("{}{every_15_min}", user_trigger("<Delay>PT2M</Delay>")?);
+        let xml = task_xml(
+            "The Pit: send any backup still owed",
+            &triggers,
+            "    <StartWhenAvailable>true</StartWhenAvailable>\n",
+            "backup sync --quiet",
+        )?;
+        register(BACKUP, &xml)
     }
 }

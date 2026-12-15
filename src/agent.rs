@@ -1,13 +1,11 @@
 //! The agent: the only process that ever holds the vault key.
 //!
-//! It listens on a Unix socket in a 0700 directory, accepts connections only
-//! from its own uid, keeps an unlocked session for a bounded time, and asks a
+//! It listens on a Unix socket in a 0700 directory (Windows: a named pipe only
+//! this user can open, ADR-0014), accepts connections only from its own user, keeps an unlocked session for a bounded time, and asks a
 //! human for approval before anything sensitive.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -19,6 +17,7 @@ use zeroize::Zeroize;
 use crate::error::{Error, Result};
 use crate::model::{now, Library};
 use crate::protocol::{Auth, Request, Response};
+use crate::transport::{self, Stream};
 use crate::vault::{self, Header, Keys, Unlocker};
 use crate::{audit, crypto, harden, ops, paths, presence, totp};
 
@@ -220,12 +219,16 @@ pub fn run(foreground: bool) -> Result<()> {
     paths::check_home_permissions()?;
     paths::ensure_layout()?;
     let sock = paths::socket_path();
-    if UnixStream::connect(&sock).is_ok() {
+    if transport::in_use(&sock) {
         return Err(Error::Exists("an agent is already running".into()));
     }
-    let _ = std::fs::remove_file(&sock);
-    let listener = UnixListener::bind(&sock)?;
-    std::fs::set_permissions(&sock, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    let listener = transport::Listener::bind(&sock)?;
+    // ADR-0014: started in the background (a logon task), leave the console window so it
+    // closes; `pit agent --foreground` keeps it to print.
+    #[cfg(windows)]
+    if !foreground {
+        unsafe { windows_sys::Win32::System::Console::FreeConsole() };
+    }
     if foreground {
         eprintln!("the pit agent listening on {}", sock.display());
     }
@@ -251,7 +254,7 @@ pub fn run(foreground: bool) -> Result<()> {
             }
             g.pending
                 .retain(|_, p| p.created.elapsed() < Duration::from_secs(300));
-            if !paths::socket_path().exists() {
+            if !transport::present(&paths::socket_path()) {
                 std::process::exit(0);
             }
         });
@@ -263,15 +266,10 @@ pub fn run(foreground: bool) -> Result<()> {
         std::thread::spawn(move || follow_watch(st));
     }
 
-    let me = unsafe { libc::getuid() };
-    for conn in listener.incoming() {
-        let Ok(stream) = conn else { continue };
-        let Some((uid, pid)) = harden::peer(stream.as_raw_fd()) else {
+    loop {
+        let Ok((stream, pid)) = listener.accept() else {
             continue;
         };
-        if uid != me {
-            continue;
-        }
         if ACTIVE.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
             ACTIVE.fetch_sub(1, Ordering::SeqCst);
             continue;
@@ -282,7 +280,6 @@ pub fn run(foreground: bool) -> Result<()> {
             ACTIVE.fetch_sub(1, Ordering::SeqCst);
         });
     }
-    Ok(())
 }
 
 /// Connections served at once; more are closed until one finishes.
@@ -292,7 +289,7 @@ static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 /// Largest request accepted on the socket (file secrets and bundles included).
 const MAX_REQUEST: u64 = 64 * 1024 * 1024;
 
-fn serve(stream: UnixStream, state: Shared, pid: i32) -> Result<()> {
+fn serve(stream: Stream, state: Shared, pid: i32) -> Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     let mut reader = BufReader::new(stream.try_clone()?).take(MAX_REQUEST);
     let mut line = String::new();
@@ -317,10 +314,11 @@ fn serve(stream: UnixStream, state: Shared, pid: i32) -> Result<()> {
             let shutdown = req.op == "shutdown";
             let r = Response::from_result(handle(&state, &caller, req));
             if shutdown {
-                let _ = std::fs::remove_file(paths::socket_path());
+                transport::remove(&paths::socket_path());
                 let mut s = stream;
                 let _ = s.write_all(&serde_json::to_vec(&r).unwrap_or_default());
                 let _ = s.write_all(b"\n");
+                let _ = s.flush();
                 std::process::exit(0);
             }
             r
@@ -332,6 +330,7 @@ fn serve(stream: UnixStream, state: Shared, pid: i32) -> Result<()> {
     let mut s = stream;
     s.write_all(&out)?;
     out.zeroize();
+    s.flush()?;
     Ok(())
 }
 
@@ -343,7 +342,7 @@ fn describe_peer(pid: i32, client: &str) -> String {
     } else {
         String::new()
     };
-    let short = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
+    let short = |p: &str| p.rsplit(['/', '\\']).next().unwrap_or(p).to_string();
     if parent.is_empty() {
         format!("{} ({})", client, short(&exe))
     } else {
@@ -356,7 +355,18 @@ fn describe_peer(pid: i32, client: &str) -> String {
 /// ran the command. A different tab or app has to be approved on its own.
 fn origin(pid: i32) -> Option<Origin> {
     const SHELLS: &[&str] = &[
-        "sh", "bash", "zsh", "fish", "dash", "ksh", "tcsh", "csh", "nu",
+        "sh",
+        "bash",
+        "zsh",
+        "fish",
+        "dash",
+        "ksh",
+        "tcsh",
+        "csh",
+        "nu",
+        "cmd",
+        "powershell",
+        "pwsh",
     ];
     let mut p = harden::parent_pid(pid);
     for _ in 0..16 {
@@ -365,10 +375,11 @@ fn origin(pid: i32) -> Option<Origin> {
         }
         let path = harden::process_path(p);
         let name = path
-            .rsplit('/')
+            .rsplit(['/', '\\'])
             .next()
             .unwrap_or("")
             .trim_start_matches('-');
+        let name = name.strip_suffix(".exe").unwrap_or(name);
         if !SHELLS.contains(&name) {
             return harden::start_time(p).map(|t| (p, t));
         }

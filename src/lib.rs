@@ -35,7 +35,10 @@ pub mod shamir;
 pub mod share;
 pub mod team;
 pub mod totp;
+pub mod transport;
 pub mod ui;
 pub mod values;
 pub mod vault;
 pub mod versions;
+#[cfg(windows)]
+mod win;
