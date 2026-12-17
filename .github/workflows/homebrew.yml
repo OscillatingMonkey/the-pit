@@ -1,0 +1,73 @@
+# Points the formula in OscillatingMonkey/homebrew-the-pit at a published release (ADR-0012).
+# Called by release.yml after it publishes; run it by hand (Actions > Homebrew > Run workflow,
+# or `gh workflow run homebrew.yml -f tag=vX.Y.Z`) to update the tap for a release already out.
+# Pushes with HOMEBREW_TAP_DEPLOY_KEY: an SSH deploy key with write access to the tap repo only.
+name: Homebrew
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+    secrets:
+      HOMEBREW_TAP_DEPLOY_KEY:
+        required: false
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "A published release tag, e.g. v0.2.0"
+        type: string
+        required: true
+
+permissions: {}
+
+jobs:
+  formula:
+    name: Update the Homebrew formula
+    runs-on: ubuntu-latest
+    permissions: {}
+    env:
+      TAG: ${{ inputs.tag }}
+    steps:
+      - name: Check the tag and the deploy key
+        env:
+          HOMEBREW_TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::'$TAG' is not a vX.Y.Z tag"; exit 1; }
+          draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft) \
+            || { echo "::error::there is no release $TAG"; exit 1; }
+          [ "$draft" = "false" ] || { echo "::error::release $TAG is still a draft"; exit 1; }
+          if [ -z "$HOMEBREW_TAP_DEPLOY_KEY" ]; then
+            {
+              echo "::error title=HOMEBREW_TAP_DEPLOY_KEY is not set::The release is published, but the Homebrew formula was not updated."
+              echo "Add a deploy key with write access to OscillatingMonkey/homebrew-the-pit, save its private half as the"
+              echo "repository secret HOMEBREW_TAP_DEPLOY_KEY, then run: gh workflow run homebrew.yml -f tag=$TAG"
+            }
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: OscillatingMonkey/homebrew-the-pit
+          ssh-key: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+          path: tap
+      - name: Point the formula at the tag
+        run: |
+          version="${TAG#v}"
+          url="https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/${TAG}.tar.gz"
+          sha=$(curl -fsSL --retry 5 --retry-all-errors "$url" | shasum -a 256 | cut -d' ' -f1)
+          f=tap/Formula/the-pit.rb
+          [ -f "$f" ] || { echo "::error::$f is missing from the tap"; exit 1; }
+          sed -i -e "s|^  url \".*\"|  url \"$url\"|" -e "s|^  sha256 \".*\"|  sha256 \"$sha\"|" "$f"
+          grep -q "^  url \"$url\"" "$f" && grep -q "^  sha256 \"$sha\"" "$f" \
+            || { echo "::error::could not find the url and sha256 lines in $f"; exit 1; }
+          if git -C tap diff --quiet; then
+            echo "the formula already points at $TAG"
+            exit 0
+          fi
+          git -C tap config user.name "github-actions[bot]"
+          git -C tap config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C tap commit -q -am "the-pit $version"
+          git -C tap push -q
+          echo "tap formula points at $url ($sha)"

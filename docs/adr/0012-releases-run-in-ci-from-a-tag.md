@@ -49,3 +49,12 @@ pushed a formula change from the maintainer's machine. `release.yml` built and a
 - Rebuilding an old tag by hand (`workflow_dispatch`) is gone; re-running the tag's workflow run
   replaces it.
 - The workflow has not been run on GitHub yet; `actionlint` was not available where it was written.
+
+## Addendum (2026-12-16): a deploy key for the tap
+
+The tap job moved to its own workflow, `homebrew.yml`, which `release.yml` calls after publishing
+and which can also be run by hand for a release already out (`gh workflow run homebrew.yml -f
+tag=vX.Y.Z`). It pushes with `HOMEBREW_TAP_DEPLOY_KEY`, an SSH deploy key with write access to
+`OscillatingMonkey/homebrew-the-pit` alone, in place of a fine-grained token: the key reaches one
+repository and nothing else on the account, and it can be created from the command line. Where this
+record says `HOMEBREW_TAP_TOKEN`, read `HOMEBREW_TAP_DEPLOY_KEY`.
