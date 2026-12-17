@@ -77,7 +77,8 @@ Releases go through CI; nothing is published from a laptop (ADR-0012).
    binaries, publishes the release, and points the formula in
    [homebrew-the-pit](https://github.com/OscillatingMonkey/homebrew-the-pit) at the new tag.
 
-The Homebrew step needs the repository secret `HOMEBREW_TAP_TOKEN`: a fine-grained token with
-Contents read and write on `OscillatingMonkey/homebrew-the-pit` only. Without it that job fails and
-says so; add the secret and re-run the failed job. If the version check fails, fix the files on
+The Homebrew step (`homebrew.yml`) needs the repository secret `HOMEBREW_TAP_DEPLOY_KEY`: the
+private half of an SSH deploy key with write access to `OscillatingMonkey/homebrew-the-pit` only.
+Without it that job fails and says so; add the secret and run
+`gh workflow run homebrew.yml -f tag=vX.Y.Z`, which updates the tap for a published release. If the version check fails, fix the files on
 `main`, delete the tag (`git push --delete origin vX.Y.Z && git tag -d vX.Y.Z`) and tag again.
