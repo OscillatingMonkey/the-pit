@@ -28,7 +28,7 @@ sha1 = "0.10"
 subtle = "2.6"
 zeroize = { version = "1.8", features = ["derive"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
-getrandom = "0.2"
+getrandom = "0.4"
 crypto_box = { version = "0.9", features = ["seal", "std"] }
 
 # Serialization and encoding
